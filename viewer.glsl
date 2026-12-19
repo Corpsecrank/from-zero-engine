@@ -723,9 +723,33 @@ layout(binding = 0) uniform sampler2D depth_map;
 layout(binding = 1) uniform sampler2DShadow shadow_map;
 layout(binding = 2) uniform sampler2D irradiance_atlas;
 layout(binding = 3) uniform sampler2D distance_atlas;
+layout(binding = 4) uniform samplerCubeArrayShadow light_shadows;
 in vec2 uv;
 out vec4 color;   /* light scattered toward the camera; a: how much of what lies behind still shows */
-const float FOG_DENSITY = 0.012, FOG_HEIGHT = 5.0, FOG_REACH = 60.0;
+const float FOG_DENSITY = 0.018, FOG_HEIGHT = 5.0, FOG_REACH = 60.0;
+float air_density(vec3 p, float time) {   /* thinner with height; ponytail: ground level taken as y = 0 */
+    /* slow drifting dust, two noise layers crossed so it varies in all three directions */
+    float dust = fractal_noise(p.xz * 0.35 + vec2(time * 0.05, 0.0)) * fractal_noise(p.zy * 0.35 + vec2(0.0, time * 0.03) + 9.0);
+    return FOG_DENSITY * exp(-max(p.y, 0.0) / FOG_HEIGHT) * (0.3 + 2.0 * dust);
+}
+/* Light a point source scatters toward the camera along the whole ray, integrated exactly:
+   the integral of 1 / distance^2 along a line is an arctangent (Sun et al. 2005, "A Practical
+   Analytic Single Scattering Model"), so the glow round a fire is smooth at any step count.
+   Density and the fog in front are taken where the ray passes the light closest; shadow is
+   averaged over the stretch of ray that gathers most of the glow. */
+vec3 light_glow(uint i, vec3 start, vec3 direction, float distance, float time, float noise) {
+    vec3 to_light = light_position[i].xyz - start;
+    float along = dot(to_light, direction), across = max(length(to_light - direction * along), 0.03);   /* no closer than the flame's own size */
+    float through = (atan((distance - along) / across) - atan(-along / across)) / across;
+    vec3 closest = start + direction * clamp(along, 0.0, distance);
+    float density = air_density(closest, time);
+    float shadow = 0.0;
+    for (int k = 0; k < 4; k++) {
+        float t = clamp(along + across * 2.0 * (float(k) + noise - 2.0), 0.0, distance);
+        shadow += 0.25 * local_shadow(light_shadows, i, start + direction * t, vec3(0.0), 0.0, 1);
+    }
+    return light_color[i].rgb * through * density * shadow * exp(-density * clamp(along, 0.0, distance)) / (4.0 * PI);   /* isotropic */
+}
 void main() {
     if (!enabled(FOG)) {
         color = vec4(0.0, 0.0, 0.0, 1.0);
@@ -741,17 +765,17 @@ void main() {
     vec3 sun_light = sunlight() * phase;
     vec3 ambient = enabled(INDIRECT) ? sample_probes(irradiance_atlas, distance_atlas, start + direction * distance * 0.5, -direction, -direction)
                                      : vec3(0.0);   /* light bounced into the air, from the probes halfway along */
-    float transmittance = 1.0;
+    float transmittance = 1.0, time = camera.w;
     vec3 scattered = vec3(0.0);
     for (int i = 0; i < STEPS; i++) {
         vec3 p = start + direction * ((float(i) + noise) * step_length);
         vec4 s = shadow_matrix * vec4(p, 1.0);
         float lit = texture(shadow_map, vec3(s.xy, s.z - 0.0005));
-        /* thinner with height, like exponential height fog; ponytail: ground level taken as y = 0 */
-        float step_transmittance = exp(-FOG_DENSITY * exp(-max(p.y, 0.0) / FOG_HEIGHT) * step_length);
+        float step_transmittance = exp(-air_density(p, time) * step_length);
         scattered += transmittance * (sun_light * lit + ambient) * (1.0 - step_transmittance);
         transmittance *= step_transmittance;
     }
+    for (uint i = 0u; i < options.z; i++) scattered += light_glow(i, start, direction, distance, time, noise);
     color = vec4(scattered, transmittance);
 }
 #endif

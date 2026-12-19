@@ -788,6 +788,7 @@ static void render_frame(float seconds) {
     bind(1, GL_TEXTURE_2D, v.shadow_map);
     bind(2, GL_TEXTURE_2D, v.irradiance_atlas);
     bind(3, GL_TEXTURE_2D, v.distance_atlas);
+    bind(4, GL_TEXTURE_CUBE_MAP_ARRAY, v.light_shadows);
     fullscreen(v.fog_target, v.width / 2, v.height / 2);
 
     gl.UseProgram(v.reflection_program);
