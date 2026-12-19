@@ -694,7 +694,8 @@ void main() {
         }
     vec2 closest_uv = (vec2(closest_pixel) + 0.5) * resolution.zw;
     vec4 previous = previous_view_projection * vec4(world_from_depth(closest_uv, closest), 1.0);
-    vec2 history_uv = uv - (closest_uv - (previous.xy / previous.w * 0.5 + 0.5));
+    /* the depth there was drawn nudged by the jitter; undo it so a still scene reads its history in place */
+    vec2 history_uv = uv - (closest_uv + jitter.xy * resolution.zw - (previous.xy / previous.w * 0.5 + 0.5));
 
     mean /= 9.0;
     vec3 deviation = sqrt(max(square / 9.0 - mean * mean, 0.0)) * 1.25;
@@ -703,8 +704,14 @@ void main() {
     float distance_out = max(abs(offset.x) / extent.x, max(abs(offset.y) / extent.y, abs(offset.z) / extent.z));
     if (distance_out > 1.0) history = mean + offset / distance_out;
 
-    float keep = any(lessThan(history_uv, vec2(0.0))) || any(greaterThan(history_uv, vec2(1.0))) ? 0.0 : 0.9;
-    vec3 result = mix(to_ycocg(compress(current)), history, keep);
+    /* Keep more history where this frame and the history agree, less where they differ, so
+       high-contrast edges stop flickering (Salvi; Pedersen, "Temporal Reprojection
+       Anti-Aliasing in INSIDE", GDC 2016). */
+    vec3 now = to_ycocg(compress(current));
+    float difference = abs(now.x - history.x) / max(now.x, max(history.x, 0.2));
+    float keep = mix(0.88, 0.97, (1.0 - difference) * (1.0 - difference));
+    if (any(lessThan(history_uv, vec2(0.0))) || any(greaterThan(history_uv, vec2(1.0)))) keep = 0.0;
+    vec3 result = mix(now, history, keep);
     color = vec4(expand(from_ycocg(result)), 1.0);
 }
 #endif
