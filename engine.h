@@ -38,18 +38,47 @@ typedef struct {
     float camera_x, camera_y, camera_z, cos_yaw, sin_yaw, cos_pitch, sin_pitch;
 } Frame;
 
-typedef enum { CLIP_VULKAN, CLIP_OPENGL } ClipConvention;
+/* Vulkan: y down, depth 0..1.  OpenGL: y up, depth -1..1.  Direct3D and Metal: y up, depth 0..1. */
+typedef enum { CLIP_VULKAN, CLIP_OPENGL, CLIP_DIRECT3D } ClipConvention;
 
 typedef struct {
     const char *name;
     int (*start)(int validate);                  /* 0 when this API or GPU is unavailable */
     void (*draw)(const Frame *frame, u32 *pixels);   /* RENDER_W x RENDER_H, 0xRRGGBB */
-    u32 (*stop)(void);                           /* returns how many validation messages were reported */
+    u32 (*stop)(void);                           /* validation messages reported, or VALIDATION_UNAVAILABLE */
 } Backend;
 
+#define VALIDATION_UNAVAILABLE 0xFFFFFFFFu   /* this machine has no validation layer for the API */
+
+/* Key codes follow Linux evdev numbering; other platforms translate to them. */
+enum { KEY_ESC = 1, KEY_W = 17, KEY_A = 30, KEY_S = 31, KEY_D = 32, KEY_SHIFT = 42,
+       KEY_SPACE = 57, KEY_F12 = 88, KEY_UP = 103, KEY_LEFT = 105, KEY_RIGHT = 106, KEY_DOWN = 108 };
+
+typedef struct {
+    u8 down[256];
+    int screenshot_requested, quit_requested;
+    float look_x, look_y;   /* pointer movement while dragging, in window pixels */
+} Input;
+
+extern Input input;
 extern u32 textures[TEXTURE_COUNT][TEXTURE_TEXELS];
 
+/* Supplied by the platform layer (linux.c, windows.c, macos.c). */
+void write_output(int to_error, const char *text, u64 length);
+int write_file(const char *path, const u8 *bytes, u64 count);
+double now_seconds(void);
+void __attribute__((noreturn)) exit_program(int code);
+void window_open(const char *title);
+int window_wait(void);                 /* 0 once the player has quit */
+void window_present(const u32 *pixels);
+
+/* Supplied by the core (engine.c). */
+int engine_main(int argument_count, char **arguments);
 void *memcpy(void *destination, const void *source, u64 count);
+void *memset(void *destination, int value, u64 count);
+void *memmove(void *destination, const void *source, u64 count);
+char *append_text(char *out, const char *text);
+char *append_number(char *out, u64 value);
 
 void print(const char *text);
 void print_number(u64 value);

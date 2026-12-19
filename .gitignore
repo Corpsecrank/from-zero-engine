@@ -1,4 +1,6 @@
 scratch-engine
 scratch-engine-gpu
+*.exe
+build/
 *.png
 materials/

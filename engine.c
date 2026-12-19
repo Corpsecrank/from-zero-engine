@@ -1,12 +1,12 @@
 /* Scratch Engine
-   A real-time 3D game renderer written from nothing. The core uses no C library,
-   no graphics library and no window library: underneath it there is only the
-   Linux kernel, reached with raw system calls, and the desktop compositor,
-   spoken to in its own wire protocol (Wayland) over a socket.
+   A real-time 3D game renderer written from nothing: no C library, no graphics
+   library, no window library. This file is the portable core. The platform
+   layer (linux.c, windows.c, macos.c) supplies output, files, time and a window
+   using only what the operating system itself provides.
 
    Each frame the game describes the scene once, as a list of vertices (Frame).
    Any backend can draw that list: the software rasterizer in this file, or the
-   GPU backends in vulkan.c and opengl.c, which must produce the same picture.
+   GPU backends (vulkan.c, opengl.c, d3d12.c, metal.c), which must match it.
 
    Controls: WASD move, Shift run, Space jump, drag with the left mouse button
    or use the arrow keys to look, F12 screenshot, Esc quit. Collect the gems. */
@@ -14,32 +14,16 @@
 #include "engine.h"
 
 /* ======================================================================
-   Kernel: system calls and the few memory routines the compiler expects
+   Memory routines the compiler expects, and text helpers
    ====================================================================== */
-
-enum {
-    SYS_WRITE = 1, SYS_CLOSE = 3, SYS_POLL = 7, SYS_MMAP = 9, SYS_SOCKET = 41,
-    SYS_CONNECT = 42, SYS_SENDMSG = 46, SYS_RECVMSG = 47, SYS_FTRUNCATE = 77,
-    SYS_CLOCK_GETTIME = 228, SYS_EXIT_GROUP = 231, SYS_OPENAT = 257, SYS_MEMFD_CREATE = 319
-};
-
-static i64 system_call(i64 number, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f) {
-    register i64 r10 __asm__("r10") = d;
-    register i64 r8 __asm__("r8") = e;
-    register i64 r9 __asm__("r9") = f;
-    i64 result;
-    __asm__ volatile("syscall"
-                     : "=a"(result)
-                     : "a"(number), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9)
-                     : "rcx", "r11", "memory");
-    return result;
-}
-
-#define SYSCALL(number, a, b, c) system_call(number, (i64)(a), (i64)(b), (i64)(c), 0, 0, 0)
 
 /* The compiler may emit calls to these for struct copies and zeroing. Hidden, so
    that in the GPU build the driver keeps using the system's faster versions. */
+#ifdef _WIN32
+#define INTERNAL
+#else
 #define INTERNAL __attribute__((visibility("hidden")))
+#endif
 
 INTERNAL void *memset(void *destination, int value, u64 count) {
     u8 *out = destination;
@@ -62,11 +46,6 @@ INTERNAL void *memmove(void *destination, const void *source, u64 count) {
     return destination;
 }
 
-static void __attribute__((noreturn)) exit_program(int code) {
-    SYSCALL(SYS_EXIT_GROUP, code, 0, 0);
-    for (;;) {}
-}
-
 u64 text_length(const char *text) {
     u64 length = 0;
     while (text[length]) length++;
@@ -84,13 +63,13 @@ static int name_matches(const char *typed, const char *name) {   /* case-insensi
     return *typed == *name;
 }
 
-static char *append_text(char *out, const char *text) {
+char *append_text(char *out, const char *text) {
     while (*text) *out++ = *text++;
     *out = 0;
     return out;
 }
 
-static char *append_number(char *out, u64 value) {
+char *append_number(char *out, u64 value) {
     char digits[24];
     int count = 0;
     do digits[count++] = (char)('0' + value % 10); while (value /= 10);
@@ -99,7 +78,7 @@ static char *append_number(char *out, u64 value) {
     return out;
 }
 
-void print(const char *text) { SYSCALL(SYS_WRITE, 1, text, text_length(text)); }
+void print(const char *text) { write_output(0, text, text_length(text)); }
 
 void print_number(u64 value) {
     char digits[24];
@@ -108,28 +87,10 @@ void print_number(u64 value) {
 }
 
 void __attribute__((noreturn)) fail(const char *reason) {
-    SYSCALL(SYS_WRITE, 2, "scratch-engine: ", 16);
-    SYSCALL(SYS_WRITE, 2, reason, text_length(reason));
-    SYSCALL(SYS_WRITE, 2, "\n", 1);
+    write_output(1, "scratch-engine: ", 16);
+    write_output(1, reason, text_length(reason));
+    write_output(1, "\n", 1);
     exit_program(1);
-}
-
-static double now_seconds(void) {
-    struct { i64 seconds, nanoseconds; } time;
-    SYSCALL(SYS_CLOCK_GETTIME, 1 /* CLOCK_MONOTONIC */, &time, 0);
-    return (double)time.seconds + (double)time.nanoseconds * 1e-9;
-}
-
-static char **environment;
-
-static const char *find_environment(const char *name) {
-    u64 length = text_length(name);
-    for (char **entry = environment; *entry; entry++) {
-        u64 i = 0;
-        while (i < length && (*entry)[i] == name[i]) i++;
-        if (i == length && (*entry)[i] == '=') return *entry + length + 1;
-    }
-    return 0;
 }
 
 /* ======================================================================
@@ -174,370 +135,6 @@ static Vec3 turn(Vec3 point, float yaw, float tilt) {
 }
 
 /* ======================================================================
-   Wayland: the compositor's wire protocol, by hand
-   Every message is: object id, (size << 16 | opcode), then 32-bit arguments.
-   ====================================================================== */
-
-#define SCALE 2
-#define WINDOW_W (RENDER_W * SCALE)
-#define WINDOW_H (RENDER_H * SCALE)
-
-struct io_vector { void *base; u64 length; };
-struct message_header {
-    void *name; u32 name_length;
-    struct io_vector *io; u64 io_count;
-    void *control; u64 control_length;
-    i32 flags;
-};
-struct control_header { u64 length; i32 level, type; };
-
-static struct {
-    int socket, running, configured, sync_done, frame_ready;
-    u32 next_id;
-    u32 registry, compositor, shm, wm_base, seat, decoration_manager;
-    u32 surface, xdg_surface, toplevel, keyboard, pointer;
-    u32 sync_callback, frame_callback;
-} wl = { .next_id = 2 };   /* id 1 is always the display */
-
-static struct { u32 id; u32 *pixels; int busy; } window_buffer[2];
-
-enum { KEY_ESC = 1, KEY_W = 17, KEY_A = 30, KEY_S = 31, KEY_D = 32, KEY_SHIFT = 42,
-       KEY_SPACE = 57, KEY_F12 = 88, KEY_UP = 103, KEY_LEFT = 105, KEY_RIGHT = 106, KEY_DOWN = 108 };
-
-static struct {
-    u8 down[256];
-    int dragging, screenshot_requested;
-    float pointer_x, pointer_y, look_x, look_y;
-} input;
-
-static u32 request[256];
-static int request_words;
-static u32 request_opcode;
-
-static u32 new_id(void) { return wl.next_id++; }   /* ponytail: ids never reused; ~800 days of frames before exhaustion */
-
-static void begin_request(u32 object, u32 opcode) {
-    request[0] = object;
-    request_opcode = opcode;
-    request_words = 2;
-}
-
-static void put_u32(u32 value) { request[request_words++] = value; }
-
-static void put_string(const char *text) {
-    u32 size = (u32)text_length(text) + 1, padded = (size + 3) & ~3u;
-    put_u32(size);
-    u8 *bytes = (u8 *)&request[request_words];
-    for (u32 i = 0; i < padded; i++) bytes[i] = i < size - 1 ? (u8)text[i] : 0;
-    request_words += (int)padded / 4;
-}
-
-static void send_request_with_fd(int fd) {
-    request[1] = (u32)(request_words * 4) << 16 | request_opcode;
-    struct io_vector io = { request, (u64)request_words * 4 };
-    struct message_header message = { 0 };
-    message.io = &io;
-    message.io_count = 1;
-    struct { struct control_header header; i32 fd, padding; } control = { { 20, 1, 1 }, fd, 0 };   /* SOL_SOCKET, SCM_RIGHTS */
-    if (fd >= 0) {
-        message.control = &control;
-        message.control_length = sizeof control;
-    }
-    if (SYSCALL(SYS_SENDMSG, wl.socket, &message, 0) < 0) fail("lost the connection to the compositor");
-}
-
-static void send_request(void) { send_request_with_fd(-1); }
-
-static u32 bind_global(u32 name, const char *interface) {
-    u32 id = new_id();
-    begin_request(wl.registry, 0);
-    put_u32(name);
-    put_string(interface);
-    put_u32(1);   /* version 1 of everything is all we need */
-    put_u32(id);
-    send_request();
-    return id;
-}
-
-static int received_fds[16], received_fd_count;
-
-static int take_received_fd(void) {
-    if (!received_fd_count) return -1;
-    int fd = received_fds[0];
-    memmove(received_fds, received_fds + 1, (u64)--received_fd_count * sizeof(int));
-    return fd;
-}
-
-static void handle_global(const u32 *args) {
-    const char *interface = (const char *)&args[2];
-    if (text_equal(interface, "wl_compositor")) wl.compositor = bind_global(args[0], interface);
-    else if (text_equal(interface, "wl_shm")) wl.shm = bind_global(args[0], interface);
-    else if (text_equal(interface, "xdg_wm_base")) wl.wm_base = bind_global(args[0], interface);
-    else if (text_equal(interface, "wl_seat") && !wl.seat) wl.seat = bind_global(args[0], interface);
-    else if (text_equal(interface, "zxdg_decoration_manager_v1")) wl.decoration_manager = bind_global(args[0], interface);
-}
-
-static void handle_key(u32 key, u32 pressed) {
-    if (key < sizeof input.down) input.down[key] = (u8)pressed;
-    if (pressed && key == KEY_ESC) wl.running = 0;
-    if (pressed && key == KEY_F12) input.screenshot_requested = 1;
-}
-
-static void handle_pointer(u32 opcode, const u32 *args) {
-    if (opcode == 0 || opcode == 2) {   /* enter or motion: positions are 24.8 fixed point */
-        float x = (float)(i32)args[opcode == 0 ? 2 : 1] / 256.0f;
-        float y = (float)(i32)args[opcode == 0 ? 3 : 2] / 256.0f;
-        if (opcode == 2 && input.dragging) {
-            input.look_x += x - input.pointer_x;
-            input.look_y += y - input.pointer_y;
-        }
-        input.pointer_x = x;
-        input.pointer_y = y;
-    } else if (opcode == 1) {
-        input.dragging = 0;
-    } else if (opcode == 3 && args[2] == 0x110) {   /* BTN_LEFT */
-        input.dragging = args[3] == 1;
-    }
-}
-
-static void handle_event(u32 object, u32 opcode, const u32 *args) {
-    if (object == 1 && opcode == 0) {
-        SYSCALL(SYS_WRITE, 2, "compositor error: ", 18);
-        fail((const char *)&args[3]);
-    }
-    if (object == wl.registry && opcode == 0) {
-        handle_global(args);
-    } else if (object == wl.sync_callback && opcode == 0) {
-        wl.sync_done = 1;
-    } else if (object == wl.frame_callback && opcode == 0) {
-        wl.frame_ready = 1;
-    } else if (object == wl.wm_base && opcode == 0) {
-        begin_request(wl.wm_base, 3);   /* pong, or the compositor thinks we froze */
-        put_u32(args[0]);
-        send_request();
-    } else if (object == wl.xdg_surface && opcode == 0) {
-        begin_request(wl.xdg_surface, 4);   /* ack_configure */
-        put_u32(args[0]);
-        send_request();
-        wl.configured = 1;
-    } else if (object == wl.toplevel && opcode == 1) {
-        wl.running = 0;
-    } else if (object == wl.seat && opcode == 0) {
-        if ((args[0] & 1) && !wl.pointer) {
-            wl.pointer = new_id();
-            begin_request(wl.seat, 0);
-            put_u32(wl.pointer);
-            send_request();
-        }
-        if ((args[0] & 2) && !wl.keyboard) {
-            wl.keyboard = new_id();
-            begin_request(wl.seat, 1);
-            put_u32(wl.keyboard);
-            send_request();
-        }
-    } else if (object == wl.keyboard) {
-        if (opcode == 0) SYSCALL(SYS_CLOSE, take_received_fd(), 0, 0);   /* keymap: raw key codes are enough */
-        else if (opcode == 2) memset(input.down, 0, sizeof input.down);
-        else if (opcode == 3) handle_key(args[2], args[3]);
-    } else if (object == wl.pointer) {
-        handle_pointer(opcode, args);
-    } else {
-        for (int i = 0; i < 2; i++)
-            if (object == window_buffer[i].id && opcode == 0) window_buffer[i].busy = 0;
-    }
-}
-
-static u32 incoming[16384];
-static u32 incoming_bytes;
-
-static void receive(void) {
-    struct io_vector io = { (u8 *)incoming + incoming_bytes, sizeof incoming - incoming_bytes };
-    u64 control[16];
-    struct message_header message = { 0 };
-    message.io = &io;
-    message.io_count = 1;
-    message.control = control;
-    message.control_length = sizeof control;
-    i64 received = SYSCALL(SYS_RECVMSG, wl.socket, &message, 0x40000000 /* MSG_CMSG_CLOEXEC */);
-    if (received <= 0) fail("lost the connection to the compositor");
-    incoming_bytes += (u32)received;
-
-    u8 *cursor = (u8 *)control, *end = cursor + message.control_length;
-    while (cursor + sizeof(struct control_header) <= end) {
-        struct control_header *header = (struct control_header *)cursor;
-        if (header->length < sizeof *header) break;
-        if (header->level == 1 && header->type == 1) {
-            i32 *fds = (i32 *)(header + 1);
-            for (u64 i = 0; i < (header->length - sizeof *header) / 4; i++) {
-                if (received_fd_count < 16) received_fds[received_fd_count++] = fds[i];
-                else SYSCALL(SYS_CLOSE, fds[i], 0, 0);
-            }
-        }
-        cursor += (header->length + 7) & ~7ull;
-    }
-}
-
-static void dispatch(void) {
-    u32 offset = 0;
-    while (incoming_bytes - offset >= 8) {
-        u32 *message = incoming + offset / 4;
-        u32 size = message[1] >> 16;
-        if (size < 8 || size % 4) fail("compositor sent a malformed message");
-        if (incoming_bytes - offset < size) break;
-        handle_event(message[0], message[1] & 0xFFFF, message + 2);
-        offset += size;
-    }
-    memmove(incoming, (u8 *)incoming + offset, incoming_bytes - offset);
-    incoming_bytes -= offset;
-}
-
-static void pump_events(int timeout_ms) {
-    struct { i32 fd; i16 events, returned_events; } watch = { wl.socket, 1 /* POLLIN */, 0 };
-    if (SYSCALL(SYS_POLL, &watch, 1, timeout_ms) > 0) {
-        receive();
-        dispatch();
-    }
-}
-
-static void roundtrip(void) {
-    wl.sync_callback = new_id();
-    wl.sync_done = 0;
-    begin_request(1, 0);   /* wl_display.sync */
-    put_u32(wl.sync_callback);
-    send_request();
-    while (!wl.sync_done) pump_events(-1);
-}
-
-static void connect_to_compositor(void) {
-    const char *display = find_environment("WAYLAND_DISPLAY");
-    const char *runtime = find_environment("XDG_RUNTIME_DIR");
-    if (!display) display = "wayland-0";
-    if (display[0] != '/' && !runtime) fail("XDG_RUNTIME_DIR is not set");
-    if ((runtime ? text_length(runtime) : 0) + text_length(display) + 2 > 108) fail("Wayland socket path is too long");
-
-    struct { u16 family; char path[108]; } address = { 1 /* AF_UNIX */, { 0 } };
-    char *end = address.path;
-    if (display[0] != '/') end = append_text(append_text(end, runtime), "/");
-    append_text(end, display);
-
-    wl.socket = (int)SYSCALL(SYS_SOCKET, 1, 1 | 0x80000 /* SOCK_STREAM | SOCK_CLOEXEC */, 0);
-    if (wl.socket < 0 || SYSCALL(SYS_CONNECT, wl.socket, &address, sizeof address) < 0)
-        fail("cannot reach the Wayland compositor; is this a Wayland desktop session?");
-}
-
-static void create_buffers(void) {
-    i64 frame_bytes = (i64)WINDOW_W * WINDOW_H * 4, pool_bytes = frame_bytes * 2;
-    int fd = (int)SYSCALL(SYS_MEMFD_CREATE, "scratch-engine", 1 /* MFD_CLOEXEC */, 0);
-    if (fd < 0 || SYSCALL(SYS_FTRUNCATE, fd, pool_bytes, 0) < 0) fail("cannot create shared memory");
-    u8 *memory = (u8 *)system_call(SYS_MMAP, 0, pool_bytes, 3 /* read|write */, 1 /* MAP_SHARED */, fd, 0);
-    if ((u64)memory > (u64)-4096) fail("cannot map shared memory");
-
-    u32 pool = new_id();
-    begin_request(wl.shm, 0);   /* create_pool; the fd travels beside the message */
-    put_u32(pool);
-    put_u32((u32)pool_bytes);
-    send_request_with_fd(fd);
-    SYSCALL(SYS_CLOSE, fd, 0, 0);
-
-    for (int i = 0; i < 2; i++) {
-        window_buffer[i].id = new_id();
-        window_buffer[i].pixels = (u32 *)(memory + i * frame_bytes);
-        begin_request(pool, 0);   /* create_buffer */
-        put_u32(window_buffer[i].id);
-        put_u32((u32)(i * frame_bytes));
-        put_u32(WINDOW_W);
-        put_u32(WINDOW_H);
-        put_u32(WINDOW_W * 4);
-        put_u32(1);   /* XRGB8888 */
-        send_request();
-    }
-}
-
-static void open_window(const char *title) {
-    connect_to_compositor();
-    wl.registry = new_id();
-    begin_request(1, 1);   /* wl_display.get_registry */
-    put_u32(wl.registry);
-    send_request();
-    roundtrip();   /* globals arrive and get bound */
-    if (!wl.compositor || !wl.shm || !wl.wm_base) fail("compositor lacks wl_compositor, wl_shm or xdg_wm_base");
-    roundtrip();   /* seat capabilities arrive */
-
-    wl.surface = new_id();
-    begin_request(wl.compositor, 0);
-    put_u32(wl.surface);
-    send_request();
-    wl.xdg_surface = new_id();
-    begin_request(wl.wm_base, 2);
-    put_u32(wl.xdg_surface);
-    put_u32(wl.surface);
-    send_request();
-    wl.toplevel = new_id();
-    begin_request(wl.xdg_surface, 1);
-    put_u32(wl.toplevel);
-    send_request();
-    begin_request(wl.toplevel, 2);
-    put_string(title);
-    send_request();
-    begin_request(wl.toplevel, 3);
-    put_string("scratch-engine");
-    send_request();
-    for (u32 opcode = 7; opcode <= 8; opcode++) {   /* max and min size: a fixed window */
-        begin_request(wl.toplevel, opcode);
-        put_u32(WINDOW_W);
-        put_u32(WINDOW_H);
-        send_request();
-    }
-    if (wl.decoration_manager) {   /* ask for a title bar drawn by the desktop */
-        u32 decoration = new_id();
-        begin_request(wl.decoration_manager, 1);
-        put_u32(decoration);
-        put_u32(wl.toplevel);
-        send_request();
-        begin_request(decoration, 1);
-        put_u32(2);   /* server side */
-        send_request();
-    }
-    begin_request(wl.surface, 6);   /* commit with no buffer asks for the first configure */
-    send_request();
-    while (!wl.configured) pump_events(-1);
-
-    create_buffers();
-    wl.running = 1;
-    wl.frame_ready = 1;
-}
-
-static void present(const u32 *pixels, int which) {
-    u32 *out = window_buffer[which].pixels;
-    for (int y = 0; y < RENDER_H; y++) {   /* each rendered pixel becomes a SCALE x SCALE block */
-        const u32 *source = pixels + y * RENDER_W;
-        u32 *first_row = out + y * SCALE * WINDOW_W;
-        for (int x = 0; x < WINDOW_W; x++) first_row[x] = source[x / SCALE];
-        for (int copy = 1; copy < SCALE; copy++) memcpy(first_row + copy * WINDOW_W, first_row, WINDOW_W * 4);
-    }
-    window_buffer[which].busy = 1;
-
-    begin_request(wl.surface, 1);   /* attach */
-    put_u32(window_buffer[which].id);
-    put_u32(0);
-    put_u32(0);
-    send_request();
-    begin_request(wl.surface, 2);   /* damage */
-    put_u32(0);
-    put_u32(0);
-    put_u32(WINDOW_W);
-    put_u32(WINDOW_H);
-    send_request();
-    wl.frame_callback = new_id();
-    begin_request(wl.surface, 3);   /* ask to be told when to draw the next frame */
-    put_u32(wl.frame_callback);
-    send_request();
-    begin_request(wl.surface, 6);   /* commit */
-    send_request();
-    wl.frame_ready = 0;
-}
-
-/* ======================================================================
    Textures, generated from noise at start-up
    ====================================================================== */
 
@@ -547,6 +144,7 @@ static const int HORIZON[3] = { HORIZON_RGB }, ZENITH[3] = { 58, 108, 190 };
 static const Vec3 SUN = { 0.36f, 0.80f, 0.48f };   /* already unit length */
 
 u32 textures[TEXTURE_COUNT][TEXTURE_TEXELS];
+Input input;
 
 static u32 pack_color(int r, int g, int b) {
     r = r < 0 ? 0 : r > 255 ? 255 : r;
@@ -813,12 +411,19 @@ static void software_draw(const Frame *f, u32 *pixels) {
 
 static const Backend software_backend = { "Software", software_start, software_draw, software_stop };
 
+extern const Backend vulkan_backend, opengl_backend, d3d12_backend, metal_backend;
+static const Backend *const backends[] = {
+    &software_backend,
 #ifdef GPU_BACKENDS
-extern const Backend vulkan_backend, opengl_backend;
-static const Backend *const backends[] = { &software_backend, &vulkan_backend, &opengl_backend };
-#else
-static const Backend *const backends[] = { &software_backend };
+    &vulkan_backend, &opengl_backend,
 #endif
+#ifdef D3D12_BACKEND
+    &d3d12_backend,
+#endif
+#ifdef METAL_BACKEND
+    &metal_backend,
+#endif
+};
 #define BACKEND_COUNT (int)(sizeof backends / sizeof backends[0])
 
 /* The GPU backends use the same camera as to_view, expressed as matrices. */
@@ -833,9 +438,9 @@ void frame_matrices(const Frame *f, ClipConvention convention, float world[16], 
             view[r][3] -= rotation[r][c] * camera[c];
         }
     }
-    int vulkan = convention == CLIP_VULKAN;
+    int vulkan = convention == CLIP_VULKAN, opengl = convention == CLIP_OPENGL;
     float scale_x = 2 * FOCAL / RENDER_W, scale_y = (vulkan ? -2 : 2) * FOCAL / RENDER_H;
-    float near = vulkan ? NEAR_PLANE : 2 * NEAR_PLANE;   /* depth 0 or -1 lands exactly on the near plane */
+    float near = opengl ? 2 * NEAR_PLANE : NEAR_PLANE;   /* depth 0 (or -1 in OpenGL) lands exactly on the near plane */
     for (int c = 0; c < 4; c++) {
         world[c * 4 + 0] = view[0][c] * scale_x;
         world[c * 4 + 1] = view[1][c] * scale_y;
@@ -845,10 +450,10 @@ void frame_matrices(const Frame *f, ClipConvention convention, float world[16], 
     for (int i = 0; i < 16; i++) screen[i] = 0;
     screen[0] = 2.0f / RENDER_W;
     screen[5] = (vulkan ? 2.0f : -2.0f) / RENDER_H;
-    screen[10] = vulkan ? 1 : 2;
+    screen[10] = opengl ? 2 : 1;
     screen[12] = -1;
     screen[13] = vulkan ? -1 : 1;
-    screen[14] = vulkan ? 0 : -1;
+    screen[14] = opengl ? -1 : 0;
     screen[15] = 1;
 }
 
@@ -875,22 +480,16 @@ static void put_big_endian(u8 *out, u32 value) {
     out[3] = (u8)value;
 }
 
-static int write_all(int fd, const u8 *bytes, u64 count) {
-    while (count) {
-        i64 written = SYSCALL(SYS_WRITE, fd, bytes, count);
-        if (written <= 0) return 0;
-        bytes += written;
-        count -= (u64)written;
-    }
-    return 1;
-}
+static u8 png_file[8 + 25 + 12 + sizeof png_idat + 12];
+static u32 png_size;
 
-static int write_chunk(int fd, const char *type, const u8 *data, u32 size) {
-    u8 header[8], footer[4];
-    put_big_endian(header, size);
-    memcpy(header + 4, type, 4);
-    put_big_endian(footer, crc_update(crc_update(0xFFFFFFFFu, header + 4, 4), data, size) ^ 0xFFFFFFFFu);
-    return write_all(fd, header, 8) && write_all(fd, data, size) && write_all(fd, footer, 4);
+static void add_chunk(const char *type, const u8 *data, u32 size) {
+    u8 *chunk = png_file + png_size;
+    put_big_endian(chunk, size);
+    memcpy(chunk + 4, type, 4);
+    memcpy(chunk + 8, data, size);
+    put_big_endian(chunk + 8 + size, crc_update(0xFFFFFFFFu, chunk + 4, size + 4) ^ 0xFFFFFFFFu);
+    png_size += size + 12;
 }
 
 static void save_png(const char *path, const u32 *pixels) {
@@ -929,12 +528,12 @@ static void save_png(const char *path, const u32 *pixels) {
     header[8] = 8;   /* bits per channel */
     header[9] = 2;   /* RGB */
 
-    int fd = (int)system_call(SYS_OPENAT, -100 /* current directory */, (i64)path,
-                              01 | 0100 | 01000 | 02000000 /* write, create, truncate, cloexec */, 0644, 0, 0);
-    int saved = fd >= 0 && write_all(fd, (const u8 *)"\x89PNG\r\n\x1a\n", 8) && write_chunk(fd, "IHDR", header, 13) &&
-                write_chunk(fd, "IDAT", png_idat, i) && write_chunk(fd, "IEND", header, 0);
-    if (fd >= 0) SYSCALL(SYS_CLOSE, fd, 0, 0);
-    print(saved ? "Saved " : "Could not save ");
+    memcpy(png_file, "\x89PNG\r\n\x1a\n", 8);
+    png_size = 8;
+    add_chunk("IHDR", header, 13);
+    add_chunk("IDAT", png_idat, i);
+    add_chunk("IEND", header, 0);
+    print(write_file(path, png_file, png_size) ? "Saved " : "Could not save ");
     print(path);
     print("\n");
 }
@@ -1189,10 +788,11 @@ static int compare_backends(void) {
 
         u64 total = RENDER_W * RENDER_H;
         u64 close_hundredths = (u64)close * 10000 / total;
-        int passed = messages == 0 && close_hundredths >= 9900;
+        int validated = messages != VALIDATION_UNAVAILABLE, passed = messages == 0 && close_hundredths >= 9900;
         all_passed &= passed;
         print("validation messages: ");
-        print_number(messages);
+        if (validated) print_number(messages);
+        else print("not checked (no validation layer for this API on this machine)");
         print("\nidentical pixels:    ");
         print_number((u64)identical * 100 / total);
         print("%\nwithin 2 levels:     ");
@@ -1202,32 +802,28 @@ static int compare_backends(void) {
         print_number(close_hundredths % 100);
         print("%\nlargest difference:  ");
         print_number(largest);
-        print(passed ? "\nPASS\n" : "\nFAIL (needs zero validation messages and 99% of pixels within 2 levels)\n");
+        print(passed ? "\nPASS\n" : !validated && close_hundredths >= 9900 ? "\nIMAGE MATCHES, UNVALIDATED\n"
+                                   : "\nFAIL (needs zero validation messages and 99% of pixels within 2 levels)\n");
     }
     return all_passed ? 0 : 1;
 }
 
 /* ======================================================================
-   Entry point: there is no C runtime, so we start at _start ourselves
+   Entry: play in a window, render one screenshot, or compare backends
    ====================================================================== */
 
 static int play(const Backend *backend, int validate) {
     if (!backend->start(validate)) fail("this backend could not start");
     char title[64];
     append_text(append_text(title, "Scratch Engine - "), backend->name);
-    open_window(title);
+    window_open(title);
     print("Scratch Engine running on ");
     print(backend->name);
     print(". WASD move, Shift run, Space jump, drag mouse to look, F12 screenshot, Esc quit.\n");
 
     double start = now_seconds(), last = start, fps_timer = start;
     int frames = 0, fps = 0;
-    while (wl.running) {
-        int free_buffer = !window_buffer[0].busy ? 0 : !window_buffer[1].busy ? 1 : -1;
-        int can_draw = wl.frame_ready && free_buffer >= 0;
-        pump_events(can_draw ? 0 : 1000);
-        if (!can_draw || !wl.running) continue;
-
+    while (window_wait()) {
         double time = now_seconds();
         float dt = (float)(time - last);
         last = time;
@@ -1238,7 +834,7 @@ static int play(const Backend *backend, int validate) {
             input.screenshot_requested = 0;
             save_screenshot(backend, pixels);
         }
-        present(pixels, free_buffer);
+        window_present(pixels);
 
         frames++;
         if (time - fps_timer >= 1) {
@@ -1251,14 +847,14 @@ static int play(const Backend *backend, int validate) {
         }
     }
     u32 messages = backend->stop();
-    if (validate) {
+    if (validate && messages != VALIDATION_UNAVAILABLE) {
         print_number(messages);
         print(" validation messages\n");
     }
     return 0;
 }
 
-static int run(int argument_count, char **arguments) {
+int engine_main(int argument_count, char **arguments) {
     const Backend *backend = &software_backend;
     int validate = 0, screenshot = 0, compare = 0;
     for (int i = 1; i < argument_count; i++) {
@@ -1269,11 +865,14 @@ static int run(int argument_count, char **arguments) {
             backend = 0;
             for (int b = 0; b < BACKEND_COUNT; b++)
                 if (name_matches(arguments[i + 1], backends[b]->name)) backend = backends[b];
-            if (!backend) fail("unknown backend; this build has: software"
-#ifdef GPU_BACKENDS
-                               ", vulkan, opengl"
-#endif
-            );
+            if (!backend) {
+                print("Backends in this build:");
+                for (int b = 0; b < BACKEND_COUNT; b++) {
+                    print(" ");
+                    print(backends[b]->name);
+                }
+                fail("unknown backend");
+            }
             i++;
         } else {
             fail("usage: scratch-engine [--backend name] [--validate] [--screenshot | --compare]");
@@ -1294,18 +893,3 @@ static int run(int argument_count, char **arguments) {
     return play(backend, validate);
 }
 
-__attribute__((used, noreturn)) void start_program(i64 *stack) {
-    int argument_count = (int)stack[0];
-    char **arguments = (char **)(stack + 1);
-    environment = arguments + argument_count + 1;
-    exit_program(run(argument_count, arguments));
-}
-
-__asm__(".text\n"
-        ".global _start\n"
-        "_start:\n"
-        "    xor %ebp, %ebp\n"
-        "    mov %rsp, %rdi\n"      /* the kernel left argc, argv, envp on the stack */
-        "    and $-16, %rsp\n"
-        "    call start_program\n"
-        "    hlt\n");
