@@ -418,7 +418,10 @@ void main() {
     float alpha = metallic_roughness.y * metallic_roughness.y;
     float filtered = sqrt(sqrt(clamp(alpha * alpha + min(2.0 * variance, 0.18), 0.0, 1.0)));
     out_albedo_metallic = vec4(base.rgb, metallic_roughness.x);
-    out_normal_roughness = vec4(n, max(filtered, 0.04));
+    /* Leaves are cut out and not metal (the chains are). A waxy leaf's sheen is broad, and the
+       lighting lets sunlight through them; the minus sign tells it which pixels are leaves. */
+    bool foliage = material.z > 0.0 && metallic_roughness.x < 0.5;
+    out_normal_roughness = foliage ? vec4(n, -max(filtered, 0.55)) : vec4(n, max(filtered, 0.04));
 }
 #endif
 
@@ -640,7 +643,8 @@ void main() {
     vec4 albedo_metallic = texelFetch(albedo_metallic_map, pixel, 0);
     vec4 normal_roughness = texelFetch(normal_roughness_map, pixel, 0);
     vec3 albedo = albedo_metallic.rgb, n = normalize(normal_roughness.xyz);
-    float metallic = albedo_metallic.a, roughness = normal_roughness.a;
+    float metallic = albedo_metallic.a, roughness = abs(normal_roughness.a);
+    bool foliage = normal_roughness.a < 0.0;
     vec3 diffuse_color = albedo * (1.0 - metallic), f0 = mix(vec3(0.04), albedo, metallic);
     float nv = max(dot(n, view), 1e-4), a = roughness * roughness;
 
@@ -670,6 +674,16 @@ void main() {
     reflected = mix(reflected, on_screen.rgb, on_screen.a);
     float specular_occlusion = clamp(pow(nv + visibility, exp2(-16.0 * a - 1.0)) - 1.0 + visibility, 0.0, 1.0);
     ambient += reflected * environment_brdf(f0, roughness, nv) * specular_occlusion;
+    /* Thin leaves pass on about as much light as they reflect, coloured by their own pigment
+       (Jacquemoud and Baret, "PROSPECT", 1990): sun and room light seen through from behind. */
+    if (foliage) {
+        vec3 transmittance = diffuse_color * 0.8;
+        float through = max(-dot(n, l), 0.0);
+        if (through > 0.0) direct += transmittance / PI * sun_light * through * sun_shadow(p, -n);
+        vec3 behind = enabled(INDIRECT) ? sample_probes(irradiance_atlas, distance_atlas, p, -n, view)
+                                        : textureLod(sky_specular, -n, SPECULAR_LEVELS - 1.0).rgb;
+        ambient += transmittance * behind * visibility;
+    }
     color = through_fog(direct + ambient);
 }
 #endif
