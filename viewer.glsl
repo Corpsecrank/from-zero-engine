@@ -1438,7 +1438,7 @@ void main() {
 }
 #endif
 
-#if defined(BALL_VERTEX) || defined(BALL_FRAGMENT) || defined(WAKE_VERTEX)
+#if defined(BALL_VERTEX) || defined(BALL_FRAGMENT) || defined(WAKE_VERTEX) || defined(CRATE_VERTEX)
 struct Ball { vec4 position; vec4 orientation; vec4 previous_position; vec4 previous_orientation; vec4 color; vec4 wake; };   /* position.w: radius */
 layout(std430, binding = 7) readonly buffer Balls { Ball balls[]; };   /* filled by simulate_balls in viewer.c */
 #endif
@@ -1588,5 +1588,68 @@ void main() {
         total += reach;
     }
     color.rgb = sum / total;
+}
+#endif
+
+#ifdef CRATE_VERTEX
+/* The physics' crates, each a box built from the vertex number alone; they follow the balls in
+   the same buffer, their color holding their half size. */
+layout(location = 0) uniform mat4 transform;
+layout(location = 1) uniform int first_crate;
+out vec3 world_normal, face_position;
+out vec4 previous_clip;
+flat out vec4 size;   /* half size; w: which crate */
+flat out vec3 face_axis;
+vec3 rotate(vec4 q, vec3 v) { return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v); }
+void main() {
+    const vec2 CORNERS[6] = vec2[6](vec2(-1, -1), vec2(1, -1), vec2(1, 1), vec2(-1, -1), vec2(1, 1), vec2(-1, 1));
+    int face = gl_VertexID / 6, axis = face >> 1;
+    float side = (face & 1) == 0 ? 1.0 : -1.0;
+    vec2 corner = CORNERS[gl_VertexID % 6];
+    vec3 local = vec3(0.0), normal = vec3(0.0);
+    normal[axis] = side;
+    local[axis] = side;
+    local[(axis + 1) % 3] = corner.x * side;   /* flipped on the far side so both faces wind the same way */
+    local[(axis + 2) % 3] = corner.y;
+    Ball b = balls[first_crate + gl_InstanceID];
+    size = b.color;
+    face_axis = vec3(axis == 0, axis == 1, axis == 2);
+    face_position = local * size.xyz;
+    world_normal = rotate(b.orientation, normal);
+    previous_clip = previous_view_projection * vec4(b.previous_position.xyz + rotate(b.previous_orientation, face_position), 1.0);
+    gl_Position = transform * vec4(b.position.xyz + rotate(b.orientation, face_position), 1.0);
+}
+#endif
+
+#ifdef CRATE_FRAGMENT
+/* Pine crates: planks with grain and dark gaps between them, a frame of darker boards round each
+   face, and a nail at each corner of the frame. */
+in vec3 world_normal, face_position;
+in vec4 previous_clip;
+flat in vec4 size;
+flat in vec3 face_axis;
+layout(location = 0) out vec4 out_albedo_metallic;
+layout(location = 1) out vec4 out_normal_roughness;
+layout(location = 2) out vec4 out_motion;
+void main() {
+    /* the face's own two directions, in metres from its centre */
+    vec2 at = face_axis.x > 0.5 ? face_position.yz : face_axis.y > 0.5 ? face_position.zx : face_position.xy;
+    vec2 half_size = face_axis.x > 0.5 ? size.yz : face_axis.y > 0.5 ? size.zx : size.xy;
+    const float FRAME = 0.045, PLANK = 0.095;
+    vec2 from_edge = half_size - abs(at);
+    bool frame = min(from_edge.x, from_edge.y) < FRAME;
+    float plank = floor((at.y + half_size.y) / PLANK), across = fract((at.y + half_size.y) / PLANK);
+    float grain_along = frame && from_edge.y < FRAME ? at.x : frame ? at.y : at.x;   /* frame boards run along their edge */
+    float seed = plank * 3.7 + size.w * 11.0 + dot(face_axis, vec3(1.0, 2.0, 3.0)) * 5.0;
+    float grain = fractal_noise(vec2(grain_along * 3.0, (frame ? min(from_edge.x, from_edge.y) : across) * 40.0 + seed));
+    vec3 wood = mix(vec3(0.42, 0.27, 0.13), vec3(0.62, 0.45, 0.25), grain) * (0.85 + 0.3 * fract(sin(seed) * 43758.5));
+    if (frame) wood *= 0.7;
+    float gap = frame ? 0.0 : 1.0 - smoothstep(0.0, 0.06, min(across, 1.0 - across));
+    wood *= 1.0 - 0.75 * gap;
+    vec2 nail_at = half_size - FRAME * 0.5 - abs(at);
+    float nail = 1.0 - smoothstep(0.004, 0.007, length(nail_at));
+    out_albedo_metallic = vec4(mix(wood, vec3(0.25), nail), nail);
+    out_normal_roughness = vec4(normalize(world_normal), mix(0.75, 0.35, nail));
+    out_motion = vec4(previous_clip.xy / previous_clip.w * 0.5 + 0.5, 0.0, 1.0);
 }
 #endif

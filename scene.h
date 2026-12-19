@@ -49,6 +49,9 @@ typedef struct { float position[3], velocity[3], spin[3], orientation[4], radius
 typedef struct { float min[2], max[2], level; u32 material; } Pool;   /* the water: its extent on x and z, its surface height, and the material of its surface, which balls pass through */
 void physics_step(Ball *balls, u32 count, const Bvh *bvh, const Pool *pool, float dt);
 float ball_submerged_volume(const Ball *ball, const Pool *pool);
+typedef struct { float position[3], velocity[3], spin[3], orientation[4], half[3], density; } Crate;   /* half: half its size along each axis */
+void crates_step(Crate *crates, u32 count, Ball *balls, u32 ball_count, const Bvh *bvh, const Pool *pool, float dt);
+float crate_submerged_volume(const Crate *crate, const Pool *pool);
 void load_gltf(const char *path, Scene *scene);   /* fails with a message on anything it cannot read */
 int decode_png(const u8 *file, u64 size, Image *image);
 int decode_jpeg(const u8 *file, u64 size, Image *image);

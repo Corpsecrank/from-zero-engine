@@ -135,3 +135,327 @@ void physics_step(Ball *balls, u32 count, const Bvh *bvh, const Pool *pool, floa
     for (u32 i = 0; i < count; i++)
         for (u32 j = i + 1; j < count; j++) collide_balls(&balls[i], &balls[j]);
 }
+
+/* ---------------------------------------------------------------- crates
+   Boxes need more than balls: they rest on faces and edges, and tumble. Each crate is touched at
+   its eight corners and twelve edge midpoints. Each point is swept from where it was to where
+   it is against the scene's triangles, so none slips through a floor between steps. Contacts
+   are solved with sequential impulses with friction (Catto, "Iterative Dynamics with Temporal
+   Coherence", GDC 2005). Crates meet each other where one's points enter the other's box
+   (ponytail: edge crossing edge is missed; a separating-axis test would catch it). Buoyancy
+   pushes at 27 points through the box, so a floating crate rights itself. */
+
+#define CRATE_FRICTION 0.5f
+#define CRATE_SKIN 0.01f   /* how near a surface a point counts as touching it */
+#define CRATE_POINTS 20
+
+static void cross(const float a[3], const float b[3], float out[3]) {
+    float x = a[1] * b[2] - a[2] * b[1], y = a[2] * b[0] - a[0] * b[2], z = a[0] * b[1] - a[1] * b[0];
+    out[0] = x, out[1] = y, out[2] = z;
+}
+
+static void rotate(const float q[4], const float v[3], float out[3]) {   /* v + 2 q x (q x v + w v) */
+    float t[3], u[3];
+    cross(q, v, t);
+    for (int i = 0; i < 3; i++) t[i] += q[3] * v[i];
+    cross(q, t, u);
+    for (int i = 0; i < 3; i++) out[i] = v[i] + 2 * u[i];
+}
+
+static void unrotate(const float q[4], const float v[3], float out[3]) {
+    float inverse[4] = { -q[0], -q[1], -q[2], q[3] };
+    rotate(inverse, v, out);
+}
+
+static float crate_mass(const Crate *c) { return c->density * 8 * c->half[0] * c->half[1] * c->half[2]; }
+
+/* The turning a twist about the world axis gives: the inverse inertia, rotated into the world. */
+static void turn_from(const Crate *c, const float twist[3], float out[3]) {
+    float m = crate_mass(c), h2[3] = { c->half[0] * c->half[0], c->half[1] * c->half[1], c->half[2] * c->half[2] };
+    float local[3];
+    unrotate(c->orientation, twist, local);
+    local[0] /= m / 3 * (h2[1] + h2[2]), local[1] /= m / 3 * (h2[0] + h2[2]), local[2] /= m / 3 * (h2[0] + h2[1]);
+    rotate(c->orientation, local, out);
+}
+
+static void crate_point(const Crate *c, int k, float out[3]) {   /* corners first, then edge midpoints */
+    static const signed char POINTS[CRATE_POINTS][3] = {
+        { -1, -1, -1 }, { 1, -1, -1 }, { -1, 1, -1 }, { 1, 1, -1 }, { -1, -1, 1 }, { 1, -1, 1 }, { -1, 1, 1 }, { 1, 1, 1 },
+        { 0, -1, -1 }, { 0, 1, -1 }, { 0, -1, 1 }, { 0, 1, 1 }, { -1, 0, -1 }, { 1, 0, -1 }, { -1, 0, 1 }, { 1, 0, 1 },
+        { -1, -1, 0 }, { 1, -1, 0 }, { -1, 1, 0 }, { 1, 1, 0 } };
+    float local[3] = { POINTS[k][0] * c->half[0], POINTS[k][1] * c->half[1], POINTS[k][2] * c->half[2] };
+    rotate(c->orientation, local, out);
+}
+
+/* How fast the body moves at offset r from its centre: v + spin x r. A ball's spin is not its
+   own (it follows its rolling), so for a ball only the velocity counts. */
+typedef struct { float *velocity, *spin; Crate *crate; float inverse_mass; } Body;
+
+static void point_velocity(const Body *b, const float r[3], float out[3]) {
+    float turning[3] = { 0, 0, 0 };
+    if (b->crate) cross(b->spin, r, turning);
+    for (int i = 0; i < 3; i++) out[i] = b->velocity[i] + turning[i];
+}
+
+static float resistance(const Body *b, const float r[3], const float direction[3]) {   /* 1 / effective mass along direction */
+    if (!b->crate) return b->inverse_mass;
+    float twist[3], turn[3], moved[3];
+    cross(r, direction, twist);
+    turn_from(b->crate, twist, turn);
+    cross(turn, r, moved);
+    return b->inverse_mass + dot(direction, moved);
+}
+
+static void push(const Body *b, const float r[3], const float impulse[3]) {
+    for (int i = 0; i < 3; i++) b->velocity[i] += impulse[i] * b->inverse_mass;
+    if (!b->crate) return;
+    float twist[3], turn[3];
+    cross(r, impulse, twist);
+    turn_from(b->crate, twist, turn);
+    for (int i = 0; i < 3; i++) b->spin[i] += turn[i];
+}
+
+/* One contact between body a (at ra from its centre) and body b (at rb; null for the scene):
+   normal points from b toward a. Stops the approach, bounces hard hits, resists sliding, and
+   parts bodies that overlap at the speed given (Baumgarte), so overlap is undone through
+   velocity, which the other contacts can answer, never by moving a body into another. */
+static void resolve(const Body *a, const float ra[3], const Body *b, const float rb[3], const float normal[3], float parting) {
+    float va[3], vb[3] = { 0, 0, 0 }, relative[3];
+    point_velocity(a, ra, va);
+    if (b) point_velocity(b, rb, vb);
+    for (int i = 0; i < 3; i++) relative[i] = va[i] - vb[i];
+    float approach = dot(relative, normal);
+    if (approach >= parting) return;
+    float bounce = approach < -1.0f ? RESTITUTION : 0;
+    float j = (parting - (1 + bounce) * approach) / (resistance(a, ra, normal) + (b ? resistance(b, rb, normal) : 0));
+    float slide[3];
+    for (int i = 0; i < 3; i++) slide[i] = relative[i] - approach * normal[i];
+    float slide_speed = square_root(dot(slide, slide)), impulse[3];
+    float friction = 0;
+    if (slide_speed > 1e-5f) {
+        for (int i = 0; i < 3; i++) slide[i] /= slide_speed;
+        friction = slide_speed / (resistance(a, ra, slide) + (b ? resistance(b, rb, slide) : 0));
+        if (friction > CRATE_FRICTION * j) friction = CRATE_FRICTION * j;
+    }
+    for (int i = 0; i < 3; i++) impulse[i] = j * normal[i] - friction * slide[i];
+    push(a, ra, impulse);
+    if (b) {
+        float back[3] = { -impulse[0], -impulse[1], -impulse[2] };
+        push(b, rb, back);
+    }
+}
+
+static int inside_triangle(const BvhTriangle *t, const float p[3]) {   /* p on its plane; judged by its own winding */
+    const float *a = t->position;
+    float edges[3][3], corners[3][3], normal[3];
+    cross(t->edge1, t->edge2, normal);
+    for (int i = 0; i < 3; i++) {
+        corners[0][i] = a[i], corners[1][i] = a[i] + t->edge1[i], corners[2][i] = a[i] + t->edge2[i];
+    }
+    for (int e = 0; e < 3; e++) {
+        float to_point[3], side[3];
+        for (int i = 0; i < 3; i++) edges[e][i] = corners[(e + 1) % 3][i] - corners[e][i], to_point[i] = p[i] - corners[e][i];
+        cross(edges[e], to_point, side);
+        if (dot(side, normal) < -1e-6f) return 0;
+    }
+    return 1;
+}
+
+#define NEARBY_MAX 512   /* triangles one crate can be near at once */
+
+typedef struct { const BvhTriangle *triangle; float face[3]; } Nearby;   /* face: its unit normal */
+
+/* The scene's triangles inside a box: gathered once per crate per step, so its points are
+   tested against a short list instead of each searching the BVH. */
+static u32 gather_triangles(const Bvh *bvh, const Pool *pool, const float low[3], const float high[3], Nearby *out) {
+    u32 found = 0, stack[BVH_MAX_DEPTH + 4], count = 0, node = 0;
+    for (;;) {
+        const BvhNode *n = &bvh->nodes[node];
+        int touches = 1;
+        for (int i = 0; i < 3; i++)
+            if (high[i] < n->min[i] || low[i] > n->max[i]) touches = 0;
+        if (touches && n->count) {
+            for (u32 k = n->first; k < n->first + n->count && found < NEARBY_MAX; k++) {
+                const BvhTriangle *t = &bvh->triangles[k];
+                if ((t->material & 0x7FFFFFFFu) == pool->material) continue;
+                float face[3];
+                cross(t->edge1, t->edge2, face);
+                float length = square_root(dot(face, face));
+                if (length < 1e-12f) continue;
+                out[found].triangle = t;
+                for (int i = 0; i < 3; i++) out[found].face[i] = face[i] / length;
+                found++;
+            }
+        } else if (touches) {
+            stack[count++] = n->first + 1;
+            node = n->first;
+            continue;
+        }
+        if (count == 0) return found;
+        node = stack[--count];
+    }
+}
+
+/* A point of a crate against the nearby triangles: the surface it would reach deepest this
+   step, and the gap to it now, beyond the skin (negative once inside). */
+static int touch_scene(const Nearby *nearby, u32 nearby_count, const float from[3], const float to[3], float normal[3], float *gap) {
+    int found = 0;
+    float deepest = 0;
+    for (u32 k = 0; k < nearby_count; k++) {
+        const BvhTriangle *t = nearby[k].triangle;
+        float face[3] = { nearby[k].face[0], nearby[k].face[1], nearby[k].face[2] }, before[3], after[3];
+        for (int i = 0; i < 3; i++) before[i] = from[i] - t->position[i], after[i] = to[i] - t->position[i];
+        float was = dot(before, face), now = dot(after, face);
+        if (was < 0 && (t->material & 0x80000000u)) {   /* double-sided, met from the back: face the other way */
+            for (int i = 0; i < 3; i++) face[i] = -face[i];
+            was = -was, now = -now;
+        }
+        if (now >= CRATE_SKIN || was < -0.1f || (found && now >= deepest)) continue;   /* clear of it, well behind a one-sided face, or not the deepest */
+        float on_plane[3];
+        for (int i = 0; i < 3; i++) on_plane[i] = to[i] - face[i] * now;
+        if (!inside_triangle(t, on_plane)) continue;
+        found = 1;
+        deepest = now;
+        *gap = was - CRATE_SKIN;
+        for (int i = 0; i < 3; i++) normal[i] = face[i];
+    }
+    return found;
+}
+
+static void float_crate(Crate *c, const Pool *pool, float dt) {   /* buoyancy and drag at 27 points through the box */
+    Body body = { c->velocity, c->spin, c, 1 / crate_mass(c) };
+    float share = crate_mass(c) / 27;
+    for (int x = -1; x <= 1; x++)
+        for (int y = -1; y <= 1; y++)
+            for (int z = -1; z <= 1; z++) {
+                float local[3] = { x * c->half[0] * 0.667f, y * c->half[1] * 0.667f, z * c->half[2] * 0.667f }, r[3], p[3];
+                rotate(c->orientation, local, r);
+                for (int i = 0; i < 3; i++) p[i] = c->position[i] + r[i];
+                if (p[0] < pool->min[0] || p[0] > pool->max[0] || p[2] < pool->min[1] || p[2] > pool->max[1] || p[1] > pool->level) continue;
+                float moving[3], impulse[3];
+                point_velocity(&body, r, moving);
+                for (int i = 0; i < 3; i++) impulse[i] = -moving[i] * share * 3.0f * dt;   /* the water's drag */
+                impulse[1] += WATER_DENSITY / c->density * share * GRAVITY * dt;
+                push(&body, r, impulse);
+            }
+}
+
+float crate_submerged_volume(const Crate *c, const Pool *pool) {   /* from the centre's depth, near enough for wakes */
+    if (c->position[0] < pool->min[0] || c->position[0] > pool->max[0] || c->position[2] < pool->min[1] || c->position[2] > pool->max[1]) return 0;
+    float h = c->half[1], wet = (pool->level - (c->position[1] - h)) / (2 * h);
+    if (wet <= 0) return 0;
+    return 8 * c->half[0] * c->half[1] * c->half[2] * (wet > 1 ? 1 : wet);
+}
+
+/* Crate a against crate b, across b's faces: the face axis along which the two overlap least
+   separates them, and a's points inside b push out along it. Called both ways round, so b's
+   points in a are handled too. */
+static void crate_meets_crate(Crate *a, Crate *b, float dt) {
+    float axes_a[3][3], axes_b[3][3], between[3], normal[3] = { 0, 0, 0 }, least = 1e9f;
+    for (int j = 0; j < 3; j++) {
+        float unit[3] = { j == 0, j == 1, j == 2 };
+        rotate(a->orientation, unit, axes_a[j]);
+        rotate(b->orientation, unit, axes_b[j]);
+    }
+    for (int i = 0; i < 3; i++) between[i] = a->position[i] - b->position[i];
+    for (int j = 0; j < 3; j++) {
+        float reach = b->half[j], along = dot(between, axes_b[j]);
+        for (int k = 0; k < 3; k++) {
+            float c = dot(axes_b[j], axes_a[k]);
+            reach += (c < 0 ? -c : c) * a->half[k];
+        }
+        float overlap = reach - (along < 0 ? -along : along);
+        if (overlap <= 0) return;
+        if (overlap < least) {
+            least = overlap;
+            for (int i = 0; i < 3; i++) normal[i] = axes_b[j][i] * (along < 0 ? -1.0f : 1.0f);
+        }
+    }
+    Body body_a = { a->velocity, a->spin, a, 1 / crate_mass(a) }, body_b = { b->velocity, b->spin, b, 1 / crate_mass(b) };
+    for (int k = 0; k < CRATE_POINTS; k++) {
+        float ra[3], rb[3], local[3];
+        crate_point(a, k, ra);
+        for (int i = 0; i < 3; i++) rb[i] = a->position[i] + ra[i] - b->position[i];
+        unrotate(b->orientation, rb, local);
+        int inside = 1;
+        for (int i = 0; i < 3; i++)
+            if ((local[i] < 0 ? -local[i] : local[i]) > b->half[i] + CRATE_SKIN) inside = 0;
+        if (inside) resolve(&body_a, ra, &body_b, rb, normal, least > CRATE_SKIN ? 0.2f * (least - CRATE_SKIN) / dt : 0);
+    }
+}
+
+static void ball_meets_crate(Ball *ball, Crate *c, float dt) {
+    float offset[3], local[3], nearest[3], away[3];
+    for (int i = 0; i < 3; i++) offset[i] = ball->position[i] - c->position[i];
+    unrotate(c->orientation, offset, local);
+    for (int i = 0; i < 3; i++) nearest[i] = local[i] < -c->half[i] ? -c->half[i] : local[i] > c->half[i] ? c->half[i] : local[i];
+    for (int i = 0; i < 3; i++) away[i] = local[i] - nearest[i];
+    float distance = square_root(dot(away, away));
+    if (distance >= ball->radius || distance < 1e-6f) return;
+    float normal[3], rc[3], rb[3];
+    for (int i = 0; i < 3; i++) away[i] /= distance;
+    rotate(c->orientation, away, normal);
+    rotate(c->orientation, nearest, rc);
+    for (int i = 0; i < 3; i++) rb[i] = -normal[i] * ball->radius;
+    Body body_ball = { ball->velocity, ball->spin, 0, 1 / (ball->density * 4.18879f * ball->radius * ball->radius * ball->radius) };
+    Body body_crate = { c->velocity, c->spin, c, 1 / crate_mass(c) };
+    resolve(&body_ball, rb, &body_crate, rc, normal, 0.2f * (ball->radius - distance) / dt);
+}
+
+void crates_step(Crate *crates, u32 count, Ball *balls, u32 ball_count, const Bvh *bvh, const Pool *pool, float dt) {
+    float before[32][CRATE_POINTS][3];   /* where each point was, to sweep it ponytail: up to 32 crates */
+    if (count > 32) count = 32;
+    for (u32 n = 0; n < count; n++) {
+        Crate *c = &crates[n];
+        for (int k = 0; k < CRATE_POINTS; k++) {
+            crate_point(c, k, before[n][k]);
+            for (int i = 0; i < 3; i++) before[n][k][i] += c->position[i];
+        }
+        c->velocity[1] -= GRAVITY * dt;
+        float_crate(c, pool, dt);
+        for (int i = 0; i < 3; i++) c->velocity[i] *= 1 - 0.02f * dt, c->spin[i] *= 1 - 0.05f * dt;
+    }
+    static Nearby nearby[NEARBY_MAX];
+    static struct { float normal[3], gap; int touching; } contacts[32][CRATE_POINTS];
+    for (u32 n = 0; n < count; n++) {   /* everything the crate could reach this step, with room to spare */
+        const Crate *c = &crates[n];
+        float reach = square_root(dot(c->half, c->half)) + square_root(dot(c->velocity, c->velocity)) * dt * 2 + 0.05f, low[3], high[3];
+        for (int i = 0; i < 3; i++) low[i] = c->position[i] - reach, high[i] = c->position[i] + reach;
+        u32 nearby_count = gather_triangles(bvh, pool, low, high, nearby);
+        for (int k = 0; k < CRATE_POINTS; k++) {   /* where each point is heading this step, and what it would meet */
+            float r[3], to[3], turning[3];
+            crate_point(c, k, r);
+            cross(c->spin, r, turning);
+            for (int i = 0; i < 3; i++) to[i] = c->position[i] + r[i] + (c->velocity[i] + turning[i]) * dt;
+            contacts[n][k].touching = touch_scene(nearby, nearby_count, before[n][k], to, contacts[n][k].normal, &contacts[n][k].gap);
+        }
+    }
+    for (int iteration = 0; iteration < 4; iteration++) {   /* contacts settle together over a few passes */
+        for (u32 n = 0; n < count; n++) {
+            Crate *c = &crates[n];
+            Body body = { c->velocity, c->spin, c, 1 / crate_mass(c) };
+            for (int k = 0; k < CRATE_POINTS; k++) {
+                if (!contacts[n][k].touching) continue;
+                float r[3], gap = contacts[n][k].gap;
+                crate_point(c, k, r);
+                resolve(&body, r, 0, 0, contacts[n][k].normal, gap > 0 ? -gap / dt : -0.2f * gap / dt);   /* close the gap this step, no further */
+            }
+        }
+        for (u32 a = 0; a < count; a++)
+            for (u32 b = 0; b < count; b++)
+                if (a != b) crate_meets_crate(&crates[a], &crates[b], dt);
+        for (u32 a = 0; a < count; a++)
+            for (u32 b = 0; b < ball_count; b++) ball_meets_crate(&balls[b], &crates[a], dt);
+    }
+    for (u32 n = 0; n < count; n++) {
+        Crate *c = &crates[n];
+        if (dot(c->velocity, c->velocity) < 0.05f * 0.05f && dot(c->spin, c->spin) < 0.1f * 0.1f)   /* nearly still: settle, so it does not creep */
+            for (int i = 0; i < 3; i++) c->velocity[i] *= 0.8f, c->spin[i] *= 0.8f;
+        for (int i = 0; i < 3; i++) c->position[i] += c->velocity[i] * dt;
+        float *q = c->orientation, s[3] = { c->spin[0] * dt * 0.5f, c->spin[1] * dt * 0.5f, c->spin[2] * dt * 0.5f };
+        float turned[4] = { q[0] + s[0] * q[3] + s[1] * q[2] - s[2] * q[1], q[1] + s[1] * q[3] + s[2] * q[0] - s[0] * q[2],
+                            q[2] + s[2] * q[3] + s[0] * q[1] - s[1] * q[0], q[3] - s[0] * q[0] - s[1] * q[1] - s[2] * q[2] };
+        float length = square_root(turned[0] * turned[0] + turned[1] * turned[1] + turned[2] * turned[2] + turned[3] * turned[3]);
+        for (int i = 0; i < 4; i++) q[i] = turned[i] / length;
+    }
+}

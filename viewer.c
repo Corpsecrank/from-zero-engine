@@ -30,6 +30,7 @@ __asm__(".section .rodata\n.global viewer_glsl\n.hidden viewer_glsl\nviewer_glsl
 #define MAX_BALLS 32
 #define PHYSICS_STEP (1.0f / 240.0f)
 #define BALL_VERTICES (24 * 16 * 6)   /* BALL_SLICES * BALL_STACKS quads in viewer.glsl */
+#define MAX_CRATES 16
 #define WAVE_WIDTH 512          /* the pool's wave grid; matches WAVE_CELLS in viewer.glsl */
 #define WAVE_HEIGHT 163
 #define WAVE_STEP (1.0f / 240.0f)
@@ -63,10 +64,13 @@ static struct {
     u32 *image_textures, white_texture, flat_normal_texture;
     u32 fog_program, fog, fog_target;
     u32 light_shadow_program, light_shadows, light_shadow_target, reflection_program, reflections;
-    u32 lens_program, lens_target, flame_program, ball_program, ball_shadow_program, wake_program, ball_buffer, motion, shadow_static, shadow_static_target;
+    u32 lens_program, lens_target, flame_program, ball_program, ball_shadow_program, crate_program, crate_shadow_program, wake_program, ball_buffer, motion, shadow_static, shadow_static_target;
     Bvh bvh;   /* kept on the CPU too, for the physics */
     Ball balls[MAX_BALLS];
     float previous_balls[MAX_BALLS][7];   /* position and orientation at the last frame, for motion vectors */
+    Crate crates[MAX_CRATES];
+    float previous_crates[MAX_CRATES][7], crate_wake[MAX_CRATES][2];
+    u32 crate_count, next_crate;
     float wake[MAX_BALLS][2];             /* water pushed aside and air driven in, not yet given to the waves */
     u32 ball_count, next_ball;
     float physics_time, shadow_transform[16];
@@ -402,8 +406,8 @@ static void create_indirect_lighting(void) {
     print(" ms\n");
     v.bvh_buffers[0] = storage_buffer(2, (u64)bvh.node_count * sizeof(BvhNode), bvh.nodes);
     v.bvh_buffers[1] = storage_buffer(3, (u64)bvh.triangle_count * sizeof(BvhTriangle), bvh.triangles);
-    v.ball_buffer = storage_buffer(7, MAX_BALLS * 24 * 4, 0);
-    gl.BufferData(GL_SHADER_STORAGE_BUFFER, MAX_BALLS * 24 * 4, 0, GL_DYNAMIC_DRAW);   /* rewritten every frame */
+    v.ball_buffer = storage_buffer(7, (MAX_BALLS + MAX_CRATES) * 24 * 4, 0);
+    gl.BufferData(GL_SHADER_STORAGE_BUFFER, (MAX_BALLS + MAX_CRATES) * 24 * 4, 0, GL_DYNAMIC_DRAW);   /* rewritten every frame */
     v.bvh = bvh;
     release_memory(skip, s->primitive_count);
 
@@ -467,6 +471,8 @@ static void create_programs(void) {
     v.ball_program = program("BALL_VERTEX", "BALL_FRAGMENT");
     v.ball_shadow_program = program("BALL_VERTEX", "BALL_SHADOW_FRAGMENT");
     v.wake_program = program("WAKE_VERTEX", "IMPACT_FRAGMENT");
+    v.crate_program = program("CRATE_VERTEX", "CRATE_FRAGMENT");
+    v.crate_shadow_program = program("CRATE_VERTEX", "BALL_SHADOW_FRAGMENT");
     v.reflection_program = program("REFLECTION_TRACE_COMPUTE", 0);
     v.wave_program = program("WAVE_COMPUTE", 0);
     v.impact_program = program("IMPACT_VERTEX", "IMPACT_FRAGMENT");
@@ -549,20 +555,33 @@ static void render_sun_dependent(void) {   /* the sky, its reflections and the s
     v.shadow_fresh = 1;
 }
 
-/* The sun's shadow map: the scene's, copied, with the balls drawn in where they are now. */
+static void draw_bodies(u32 ball_program, u32 crate_program, const float transform[16]) {
+    if (v.ball_count) {
+        gl.UseProgram(ball_program);
+        gl.UniformMatrix4fv(0, 1, 0, transform);
+        gl.DrawArraysInstanced(GL_TRIANGLES, 0, BALL_VERTICES, (i32)v.ball_count);
+    }
+    if (v.crate_count) {
+        gl.UseProgram(crate_program);
+        gl.UniformMatrix4fv(0, 1, 0, transform);
+        gl.Uniform1i(1, (i32)v.ball_count);   /* crates follow the balls in the buffer */
+        gl.DrawArraysInstanced(GL_TRIANGLES, 0, 36, (i32)v.crate_count);
+    }
+}
+
+/* The sun's shadow map: the scene's, copied, with the balls and crates drawn in where they are now. */
 static void update_moving_shadows(void) {
-    if (!v.ball_count && !v.shadow_fresh) return;
+    u32 moving = v.ball_count + v.crate_count;
+    if (!moving && !v.shadow_fresh) return;
     gl.CopyImageSubData(v.shadow_static, GL_TEXTURE_2D, 0, 0, 0, 0, v.shadow_map, GL_TEXTURE_2D, 0, 0, 0, 0, SHADOW_SIZE, SHADOW_SIZE, 1);
     v.shadow_fresh = 0;
-    if (!v.ball_count) return;
+    if (!moving) return;
     gl.BindFramebuffer(GL_FRAMEBUFFER, v.shadow_target);
     gl.Viewport(0, 0, SHADOW_SIZE, SHADOW_SIZE);
     gl.Enable(GL_DEPTH_TEST);
     gl.Enable(GL_POLYGON_OFFSET_FILL);
     gl.PolygonOffset(1.5f, 2.0f);
-    gl.UseProgram(v.ball_shadow_program);
-    gl.UniformMatrix4fv(0, 1, 0, v.shadow_transform);
-    gl.DrawArraysInstanced(GL_TRIANGLES, 0, BALL_VERTICES, (i32)v.ball_count);
+    draw_bodies(v.ball_shadow_program, v.crate_shadow_program, v.shadow_transform);
     gl.Disable(GL_POLYGON_OFFSET_FILL);
     gl.Disable(GL_DEPTH_TEST);
 }
@@ -571,62 +590,89 @@ static void update_moving_shadows(void) {
 
 static Pool POOL = { { -2.48f, -0.88f }, { 1.48f, 0.38f }, 0.36f, 0 };   /* WAVE_ORIGIN, WAVE_SIZE and WATER_LEVEL in viewer.glsl; material set by add_pool */
 
+static void remember_pose(float pose[7], const float position[3], const float orientation[4]) {   /* for motion vectors */
+    for (int i = 0; i < 3; i++) pose[i] = position[i];
+    for (int i = 0; i < 4; i++) pose[3 + i] = orientation[i];
+}
+
 static void throw_ball(const float from[3], const float velocity[3]) {
     Ball *b = &v.balls[v.next_ball];
     *b = (Ball){ .radius = 0.11f, .density = 650.0f, .orientation = { 0, 0, 0, 1 } };   /* wood: it floats, two thirds under */
     for (int i = 0; i < 3; i++) b->position[i] = from[i], b->velocity[i] = velocity[i];
-    for (int i = 0; i < 3; i++) v.previous_balls[v.next_ball][i] = from[i];
-    for (int i = 0; i < 4; i++) v.previous_balls[v.next_ball][3 + i] = b->orientation[i];
+    remember_pose(v.previous_balls[v.next_ball], b->position, b->orientation);
     v.wake[v.next_ball][0] = v.wake[v.next_ball][1] = 0;
     v.next_ball = (v.next_ball + 1) % MAX_BALLS;   /* past the limit, the oldest goes */
     if (v.ball_count < MAX_BALLS) v.ball_count++;
 }
 
-/* Steps the balls at a fixed rate, and notes the water each one pushes aside for the waves. */
-static void simulate_balls(float seconds) {
-    for (u32 i = 0; i < v.ball_count; i++) {
-        for (int k = 0; k < 3; k++) v.previous_balls[i][k] = v.balls[i].position[k];
-        for (int k = 0; k < 4; k++) v.previous_balls[i][3 + k] = v.balls[i].orientation[k];
-    }
-    if (seconds < v.physics_time || seconds - v.physics_time > 0.25f) v.physics_time = seconds;   /* the clock restarted, or a long stall */
-    for (; v.physics_time + PHYSICS_STEP <= seconds; v.physics_time += PHYSICS_STEP) {
-        float before[MAX_BALLS], falling[MAX_BALLS];
-        for (u32 i = 0; i < v.ball_count; i++) before[i] = ball_submerged_volume(&v.balls[i], &POOL), falling[i] = v.balls[i].velocity[1];
-        physics_step(v.balls, v.ball_count, &v.bvh, &POOL, PHYSICS_STEP);
-        for (u32 i = 0; i < v.ball_count; i++) {
-            /* water the ball pushes aside, spread over a patch twice its width, and air where it plunges in */
-            float displaced = ball_submerged_volume(&v.balls[i], &POOL) - before[i], r = v.balls[i].radius;
-            v.wake[i][0] -= displaced / (3.14159265f * 4 * r * r) * 3.0f;
-            if (before[i] == 0 && displaced > 0 && falling[i] < -1.0f) v.wake[i][1] += -falling[i] * 2.0f;
-        }
-    }
-
-    float data[MAX_BALLS][24];   /* matches Ball in viewer.glsl */
-    for (u32 i = 0; i < v.ball_count; i++) {
-        const Ball *b = &v.balls[i];
-        static const float COLORS[4][3] = { { 0.55f, 0.12f, 0.08f }, { 0.12f, 0.25f, 0.5f }, { 0.6f, 0.45f, 0.1f }, { 0.15f, 0.4f, 0.18f } };
-        float row[24] = { b->position[0], b->position[1], b->position[2], b->radius,
-                          b->orientation[0], b->orientation[1], b->orientation[2], b->orientation[3],
-                          v.previous_balls[i][0], v.previous_balls[i][1], v.previous_balls[i][2], 0,
-                          v.previous_balls[i][3], v.previous_balls[i][4], v.previous_balls[i][5], v.previous_balls[i][6],
-                          COLORS[i % 4][0], COLORS[i % 4][1], COLORS[i % 4][2], 0,
-                          v.wake[i][0], v.wake[i][1], 0, 0 };
-        memcpy(data[i], row, sizeof row);
-    }
-    gl.BindBuffer(GL_SHADER_STORAGE_BUFFER, v.ball_buffer);
-    gl.BufferSubData(GL_SHADER_STORAGE_BUFFER, 0, (i64)(v.ball_count * sizeof data[0]), data);
-    for (u32 i = 0; i < v.ball_count; i++) v.wake[i][0] = v.wake[i][1] = 0;   /* handed to the waves this frame */
+static void throw_crate(const float from[3], const float velocity[3], const float spin[3]) {
+    Crate *c = &v.crates[v.next_crate];
+    *c = (Crate){ .half = { 0.2f, 0.2f, 0.2f }, .density = 450.0f, .orientation = { 0, 0, 0, 1 } };   /* pine: floats nearly half out */
+    for (int i = 0; i < 3; i++) c->position[i] = from[i], c->velocity[i] = velocity[i], c->spin[i] = spin[i];
+    remember_pose(v.previous_crates[v.next_crate], c->position, c->orientation);
+    v.crate_wake[v.next_crate][0] = v.crate_wake[v.next_crate][1] = 0;
+    v.next_crate = (v.next_crate + 1) % MAX_CRATES;
+    if (v.crate_count < MAX_CRATES) v.crate_count++;
 }
 
-static void throw_from_camera(void) {   /* F throws a ball where the camera looks */
-    static u8 was_down;
-    if (input.down[KEY_F] && !was_down) {
-        float forward[3], right[3], up[3], from[3], velocity[3];
-        camera_axes(forward, right, up);
-        for (int i = 0; i < 3; i++) from[i] = v.camera[i] + forward[i] * 0.4f, velocity[i] = forward[i] * 7.0f + up[i] * 1.0f;
-        throw_ball(from, velocity);
+/* Water a body pushes aside, spread over a patch twice its width, and air where it plunges in. */
+static void stir(float wake[2], float before, float after, float width, float falling) {
+    wake[0] -= (after - before) / (3.14159265f * width * width) * 3.0f;
+    if (before == 0 && after > 0 && falling < -1.0f) wake[1] += -falling * 2.0f;
+}
+
+static void body_row(float row[24], const float position[3], float size, const float orientation[4], const float pose[7],
+                     const float look[4], const float wake[2]) {   /* matches Body in viewer.glsl */
+    const float values[24] = { position[0], position[1], position[2], size, orientation[0], orientation[1], orientation[2], orientation[3],
+                               pose[0], pose[1], pose[2], 0, pose[3], pose[4], pose[5], pose[6],
+                               look[0], look[1], look[2], look[3], wake[0], wake[1], 0, 0 };
+    memcpy(row, values, sizeof values);
+}
+
+/* Steps the balls and crates at a fixed rate, and notes the water each pushes aside for the waves. */
+static void simulate_bodies(float seconds) {
+    for (u32 i = 0; i < v.ball_count; i++) remember_pose(v.previous_balls[i], v.balls[i].position, v.balls[i].orientation);
+    for (u32 i = 0; i < v.crate_count; i++) remember_pose(v.previous_crates[i], v.crates[i].position, v.crates[i].orientation);
+    if (seconds < v.physics_time || seconds - v.physics_time > 0.25f) v.physics_time = seconds;   /* the clock restarted, or a long stall */
+    for (; v.physics_time + PHYSICS_STEP <= seconds; v.physics_time += PHYSICS_STEP) {
+        float before[MAX_BALLS], falling[MAX_BALLS], crate_before[MAX_CRATES], crate_falling[MAX_CRATES];
+        for (u32 i = 0; i < v.ball_count; i++) before[i] = ball_submerged_volume(&v.balls[i], &POOL), falling[i] = v.balls[i].velocity[1];
+        for (u32 i = 0; i < v.crate_count; i++) crate_before[i] = crate_submerged_volume(&v.crates[i], &POOL), crate_falling[i] = v.crates[i].velocity[1];
+        physics_step(v.balls, v.ball_count, &v.bvh, &POOL, PHYSICS_STEP);
+        crates_step(v.crates, v.crate_count, v.balls, v.ball_count, &v.bvh, &POOL, PHYSICS_STEP);
+        for (u32 i = 0; i < v.ball_count; i++)
+            stir(v.wake[i], before[i], ball_submerged_volume(&v.balls[i], &POOL), 2 * v.balls[i].radius, falling[i]);
+        for (u32 i = 0; i < v.crate_count; i++)
+            stir(v.crate_wake[i], crate_before[i], crate_submerged_volume(&v.crates[i], &POOL), 2 * v.crates[i].half[0], crate_falling[i]);
     }
-    was_down = input.down[KEY_F];
+
+    float data[MAX_BALLS + MAX_CRATES][24];   /* balls, then crates */
+    for (u32 i = 0; i < v.ball_count; i++) {
+        static const float COLORS[4][4] = { { 0.55f, 0.12f, 0.08f, 0 }, { 0.12f, 0.25f, 0.5f, 0 }, { 0.6f, 0.45f, 0.1f, 0 }, { 0.15f, 0.4f, 0.18f, 0 } };
+        body_row(data[i], v.balls[i].position, v.balls[i].radius, v.balls[i].orientation, v.previous_balls[i], COLORS[i % 4], v.wake[i]);
+    }
+    for (u32 i = 0; i < v.crate_count; i++) {
+        const Crate *c = &v.crates[i];
+        float half[4] = { c->half[0], c->half[1], c->half[2], (float)i };   /* w: which crate, to vary the wood */
+        body_row(data[v.ball_count + i], c->position, c->half[0], c->orientation, v.previous_crates[i], half, v.crate_wake[i]);
+    }
+    gl.BindBuffer(GL_SHADER_STORAGE_BUFFER, v.ball_buffer);
+    gl.BufferSubData(GL_SHADER_STORAGE_BUFFER, 0, (i64)((v.ball_count + v.crate_count) * sizeof data[0]), data);
+    for (u32 i = 0; i < v.ball_count; i++) v.wake[i][0] = v.wake[i][1] = 0;   /* handed to the waves this frame */
+    for (u32 i = 0; i < v.crate_count; i++) v.crate_wake[i][0] = v.crate_wake[i][1] = 0;
+}
+
+static void throw_from_camera(void) {   /* F throws a ball where the camera looks, G a crate */
+    static u8 was_down[2];
+    float forward[3], right[3], up[3], from[3], velocity[3];
+    camera_axes(forward, right, up);
+    for (int i = 0; i < 3; i++) from[i] = v.camera[i] + forward[i] * 0.5f, velocity[i] = forward[i] * 6.0f + up[i] * 1.0f;
+    if (input.down[KEY_F] && !was_down[0]) throw_ball(from, velocity);
+    if (input.down[KEY_G] && !was_down[1]) {
+        float tumble[3] = { right[0] * 4.0f, right[1] * 4.0f + 1.5f, right[2] * 4.0f };   /* end over end, as thrown */
+        throw_crate(from, velocity, tumble);
+    }
+    was_down[0] = input.down[KEY_F], was_down[1] = input.down[KEY_G];
 }
 
 static void update_probes(void) {
@@ -710,12 +756,12 @@ static void simulate_water(float seconds) {
         gl.Disable(GL_BLEND);
         v.wave_current = next;
     }
-    if (v.ball_count) {   /* this frame's wakes, uploaded with the balls */
+    if (v.ball_count + v.crate_count) {   /* this frame's wakes, uploaded with the bodies */
         gl.UseProgram(v.wake_program);
         gl.BindFramebuffer(GL_FRAMEBUFFER, v.wave_target[v.wave_current]);
         gl.Viewport(0, 0, WAVE_WIDTH, WAVE_HEIGHT);
         gl.Enable(GL_BLEND);
-        gl.DrawArrays(GL_POINTS, 0, (i32)v.ball_count);
+        gl.DrawArrays(GL_POINTS, 0, (i32)(v.ball_count + v.crate_count));
         gl.Disable(GL_BLEND);
     }
 }
@@ -768,7 +814,7 @@ static void render_frame(float seconds) {
     gl.BindBuffer(GL_UNIFORM_BUFFER, v.uniform_buffer);
     gl.BufferSubData(GL_UNIFORM_BUFFER, 0, sizeof v.uniforms, &v.uniforms);
     if (v.sun_changed) render_sun_dependent();
-    simulate_balls(seconds);
+    simulate_bodies(seconds);
     update_moving_shadows();
     if (v.features & INDIRECT) update_probes();
     simulate_water(seconds);
@@ -783,11 +829,7 @@ static void render_frame(float seconds) {
     gl.UniformMatrix4fv(0, 1, 0, v.uniforms.view_projection);
     bind(3, GL_TEXTURE_2D, v.wave[v.wave_current]);
     draw_scene(0);
-    if (v.ball_count) {
-        gl.UseProgram(v.ball_program);
-        gl.UniformMatrix4fv(0, 1, 0, v.uniforms.view_projection);
-        gl.DrawArraysInstanced(GL_TRIANGLES, 0, BALL_VERTICES, (i32)v.ball_count);
-    }
+    draw_bodies(v.ball_program, v.crate_program, v.uniforms.view_projection);
     gl.Disable(GL_DEPTH_TEST);
 
     gl.UseProgram(v.occlusion_program);
@@ -915,6 +957,7 @@ static const Viewpoint VIEWPOINTS[] = {   /* for screenshots */
     { 2.9f, 0.8f, -0.75f, -1.42f, -0.08f },    /* low along the pool */
     { 0.45f, 0.75f, -0.25f, -1.5708f, -0.3f }, /* close on where the fountain lands */
     { 3.9f, 1.3f, 0.2f, 0.0f, -0.12f },        /* a hanging fire bowl in the arcade */
+    { 1.9f, 1.1f, 1.5f, -1.5708f, -0.3f },     /* the crates and balls dropped beside the pool */
 };
 
 static void place_camera(const Viewpoint *at) {
@@ -1127,6 +1170,12 @@ int viewer_main(const char *scene_path, int screenshot, int validate) {
             float still[3] = { 0.3f * (float)(i % 3) - 0.3f, 0, 0.2f };
             throw_ball(DROPS[i], still);
         }
+        /* two crates side by side by the pool with a third dropped on them, and one into the water */
+        static const float CRATES[4][3] = { { 0.2f, 0.4f, 1.3f }, { 0.2f, 0.4f, 1.75f }, { 0.25f, 1.6f, 1.52f }, { -1.2f, 1.8f, -0.3f } };
+        for (int i = 0; i < 4; i++) {
+            float none[3] = { 0, 0, 0 }, tip[3] = { 0, 0, i == 3 ? 2.0f : 0 };
+            throw_crate(CRATES[i], none, tip);
+        }
         for (u32 i = 0; i < sizeof VIEWPOINTS / sizeof VIEWPOINTS[0]; i++) {
             place_camera(&VIEWPOINTS[i]);
             double frame_start = 0;
@@ -1181,7 +1230,7 @@ int viewer_main(const char *scene_path, int screenshot, int validate) {
         }
         print(v.shown_count ? "Frames go straight from the GPU to the screen\n" : "Frames are copied through the CPU\n");
         print("WASD move, Q/E down/up, Shift faster, drag to look, arrow keys move the sun,\n"
-              "1-8 switch shadows, ambient occlusion, indirect light, bloom, anti-aliasing, fog, reflections, depth of field and motion blur. F throws a ball, F12 screenshot, Esc quit.\n");
+              "1-8 switch shadows, ambient occlusion, indirect light, bloom, anti-aliasing, fog, reflections, depth of field and motion blur. F throws a ball, G a crate, F12 screenshot, Esc quit.\n");
         place_camera(&VIEWPOINTS[0]);
         double last = now_seconds(), fps_timer = last;
         float smooth_dt = 1.0f / 60.0f;
