@@ -56,7 +56,7 @@ static void resolve_contact(Ball *b, const float normal[3], float depth, float d
     b->spin[2] = (normal[0] * slide[1] - normal[1] * slide[0]) / b->radius;
 }
 
-static void collide_with_scene(Ball *b, const Bvh *bvh, float dt) {
+static void collide_with_scene(Ball *b, const Bvh *bvh, const Pool *pool, float dt) {
     u32 stack[BVH_MAX_DEPTH + 4], depth = 0, node = 0;
     for (;;) {
         const BvhNode *n = &bvh->nodes[node];
@@ -65,6 +65,7 @@ static void collide_with_scene(Ball *b, const Bvh *bvh, float dt) {
             if (b->position[i] + b->radius < n->min[i] || b->position[i] - b->radius > n->max[i]) touches = 0;
         if (touches && n->count) {
             for (u32 t = n->first; t < n->first + n->count; t++) {
+                if ((bvh->triangles[t].material & 0x7FFFFFFFu) == pool->material) continue;
                 float nearest[3], away[3];
                 closest_on_triangle(b->position, &bvh->triangles[t], nearest);
                 for (int i = 0; i < 3; i++) away[i] = b->position[i] - nearest[i];
@@ -129,7 +130,7 @@ void physics_step(Ball *balls, u32 count, const Bvh *bvh, const Pool *pool, floa
                             q[2] + s[2] * q[3] + s[0] * q[1] - s[1] * q[0], q[3] - s[0] * q[0] - s[1] * q[1] - s[2] * q[2] };
         float length = square_root(turned[0] * turned[0] + turned[1] * turned[1] + turned[2] * turned[2] + turned[3] * turned[3]);
         for (int i = 0; i < 4; i++) q[i] = turned[i] / length;
-        collide_with_scene(b, bvh, dt);
+        collide_with_scene(b, bvh, pool, dt);
     }
     for (u32 i = 0; i < count; i++)
         for (u32 j = i + 1; j < count; j++) collide_balls(&balls[i], &balls[j]);

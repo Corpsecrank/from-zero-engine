@@ -560,7 +560,7 @@ static void update_moving_shadows(void) {
 
 /* ---------------------------------------------------------------- physics */
 
-static const Pool POOL = { { -2.48f, -0.88f }, { 1.48f, 0.38f }, 0.36f };   /* WAVE_ORIGIN, WAVE_SIZE and WATER_LEVEL in viewer.glsl */
+static Pool POOL = { { -2.48f, -0.88f }, { 1.48f, 0.38f }, 0.36f, 0 };   /* WAVE_ORIGIN, WAVE_SIZE and WATER_LEVEL in viewer.glsl; material set by add_pool */
 
 static void throw_ball(const float from[3], const float velocity[3]) {
     Ball *b = &v.balls[v.next_ball];
@@ -1044,7 +1044,7 @@ static void add_pool(Scene *s) {
     const float up[3] = { 0, 1, 0 };
     add_quad(s, corner, up);
     surface->index_count = 6;
-    surface->material = s->material_count++;
+    surface->material = POOL.material = s->material_count++;
 
     Material *glow = &s->materials[s->material_count];
     *glow = (Material){ .base_color = -1, .normal = -1, .metallic_roughness = -1, .base_color_factor = { 1, 0.62f, 0.3f, 1 }, .lamp = 1 };

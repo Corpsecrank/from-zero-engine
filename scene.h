@@ -46,7 +46,7 @@ void build_bvh(const Scene *scene, const u8 *skip_primitive, Bvh *bvh);
 
 /* physics.c */
 typedef struct { float position[3], velocity[3], spin[3], orientation[4], radius, density; } Ball;   /* orientation: x, y, z, w */
-typedef struct { float min[2], max[2], level; } Pool;   /* the water: its extent on x and z, and its surface height */
+typedef struct { float min[2], max[2], level; u32 material; } Pool;   /* the water: its extent on x and z, its surface height, and the material of its surface, which balls pass through */
 void physics_step(Ball *balls, u32 count, const Bvh *bvh, const Pool *pool, float dt);
 float ball_submerged_volume(const Ball *ball, const Pool *pool);
 void load_gltf(const char *path, Scene *scene);   /* fails with a message on anything it cannot read */
