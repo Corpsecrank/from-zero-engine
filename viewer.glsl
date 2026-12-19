@@ -276,12 +276,21 @@ void main() {
     if (!gl_FrontFacing) n = -n;
     mat3 frame = cotangent_frame(n, world_position, uv);
     vec4 base = texture(base_color_map, uv) * base_color_factor;
+    /* Smaller mip levels average cut-out edges toward transparent, so leaves thin and fizz
+       at a distance; scaling alpha up with the level keeps their coverage (Golus 2017). */
+    base.a *= 1.0 + max(textureQueryLod(base_color_map, uv).x, 0.0) * 0.25;
     if (base.a < material.z) discard;
     vec3 tangent_normal = texture(normal_map, uv).xyz * 2.0 - 1.0;
     n = normalize(frame * tangent_normal);
     vec2 metallic_roughness = texture(metallic_roughness_map, uv).bg * material.xy;
+    /* Where the normal turns faster than a pixel can show, widen the highlight so it does not
+       sparkle (Tokuyoshi and Kaplanyan, "Improved Geometric Specular Antialiasing", 2019). */
+    vec3 n_dx = dFdx(n), n_dy = dFdy(n);
+    float variance = 0.25 * (dot(n_dx, n_dx) + dot(n_dy, n_dy));
+    float alpha = metallic_roughness.y * metallic_roughness.y;
+    float filtered = sqrt(sqrt(clamp(alpha * alpha + min(2.0 * variance, 0.18), 0.0, 1.0)));
     out_albedo_metallic = vec4(base.rgb, metallic_roughness.x);
-    out_normal_roughness = vec4(n, max(metallic_roughness.y, 0.04));
+    out_normal_roughness = vec4(n, max(filtered, 0.04));
 }
 #endif
 
