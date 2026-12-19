@@ -3,6 +3,7 @@
 # ./build.sh gpu      adds Vulkan and OpenGL; the only outside symbols are driver entry points
 # ./build.sh windows  DX12 build (scratch-engine-dx12.exe); needs lld-link (sudo apt install lld)
 # ./build.sh macos    Metal build, compiled only: linking and running it needs a Mac
+# ./build.sh test     crate physics checks
 set -e
 FLAGS="-O2 -Wall -Wextra -ffreestanding -fno-stack-protector"
 LINUX_FLAGS="$FLAGS -nostdlib -fno-pie -no-pie -fno-tree-loop-distribute-patterns -fno-asynchronous-unwind-tables"
@@ -36,6 +37,9 @@ macos)
         clang --target=arm64-apple-macos13 $FLAGS -DMETAL_BACKEND -c $source.c -o build/macos/$source.o
     done
     echo "Compiled build/macos/*.o. Link on a Mac with: cc build/macos/*.o -framework Metal -lobjc -o scratch-engine-metal" ;;
+test)
+    mkdir -p build
+    cc -O2 -Wall -Wextra -ffreestanding -o build/physics-test physics_test.c physics.c -lm && build/physics-test ;;
 *)
     cc $LINUX_FLAGS -static -o scratch-engine engine.c linux.c ;;
 esac
