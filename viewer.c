@@ -64,7 +64,7 @@ static struct {
     u32 *image_textures, white_texture, flat_normal_texture;
     u32 fog_program, fog, fog_target;
     u32 light_shadow_program, light_shadows, light_shadow_target, reflection_program, reflections;
-    u32 lens_program, lens_target, flame_program, ball_program, ball_shadow_program, crate_program, crate_shadow_program, wake_program, ball_buffer, motion, shadow_static, shadow_static_target;
+    u32 depth_of_field_program, motion_blur_program, focused, focused_target, lens_target, flame_program, ball_program, ball_shadow_program, crate_program, crate_shadow_program, wake_program, ball_buffer, motion, shadow_static, shadow_static_target;
     Bvh bvh;   /* kept on the CPU too, for the physics */
     Ball balls[MAX_BALLS];
     float previous_balls[MAX_BALLS][7];   /* position and orientation at the last frame, for motion vectors */
@@ -332,6 +332,8 @@ static void create_targets(void) {
     v.lit = texture(GL_TEXTURE_2D, GL_RGBA16F, w, h, 1, GL_NEAREST);
     v.lit_target = target(1, &v.lit, 0);
     v.spray_target = target(1, &v.lit, v.depth);
+    v.focused = texture(GL_TEXTURE_2D, GL_RGBA16F, w, h, 1, GL_NEAREST);   /* the lit render through the lens, blurred where out of focus */
+    v.focused_target = target(1, &v.focused, 0);
     v.reflections = texture(GL_TEXTURE_2D, GL_RGBA16F, w / 4, h / 4, 1, GL_LINEAR);
     gl.GenTextures(1, &v.light_shadows);
     gl.BindTexture(GL_TEXTURE_CUBE_MAP_ARRAY, v.light_shadows);
@@ -354,7 +356,7 @@ static void create_targets(void) {
         v.history_target[i] = target(1, &v.history[i], 0);
     }
     w = v.width, h = v.height;   /* the rest at the display's size */
-    v.lens = texture(GL_TEXTURE_2D, GL_RGBA16F, w, h, 1, GL_LINEAR);   /* the anti-aliased image through the lens: blurred where out of focus or moving */
+    v.lens = texture(GL_TEXTURE_2D, GL_RGBA16F, w, h, 1, GL_LINEAR);   /* the anti-aliased image through the lens: blurred where moving */
     v.lens_target = target(1, &v.lens, 0);
     for (int i = 0; i < BLOOM_LEVELS; i++) {
         v.bloom[i] = texture(GL_TEXTURE_2D, GL_R11F_G11F_B10F, w >> (i + 1), h >> (i + 1), 1, GL_LINEAR);
@@ -466,7 +468,8 @@ static void create_programs(void) {
     v.gbuffer_program = program("SCENE_VERTEX", "GBUFFER_FRAGMENT");
     v.spray_program = program("SPRAY_VERTEX", "SPRAY_FRAGMENT");
     v.flame_program = program("FLAME_VERTEX", "FLAME_FRAGMENT");
-    v.lens_program = program("FULLSCREEN_VERTEX", "LENS_FRAGMENT");
+    v.depth_of_field_program = program("FULLSCREEN_VERTEX", "DEPTH_OF_FIELD_FRAGMENT");
+    v.motion_blur_program = program("FULLSCREEN_VERTEX", "MOTION_BLUR_FRAGMENT");
     v.light_shadow_program = program("SCENE_VERTEX", "LIGHT_SHADOW_FRAGMENT");
     v.ball_program = program("BALL_VERTEX", "BALL_FRAGMENT");
     v.ball_shadow_program = program("BALL_VERTEX", "BALL_SHADOW_FRAGMENT");
@@ -877,19 +880,28 @@ static void render_frame(float seconds) {
     fullscreen(v.lit_target, v.render_width, v.render_height);
     gl.BindSampler(9, 0);
     draw_spray(current);
+    u32 anti_aliasing_input = v.lit;
+    if (v.features & LENS) {
+        gl.UseProgram(v.depth_of_field_program);
+        gl.Uniform4f(0, (float)v.render_width, (float)v.render_height, 1.0f / (float)v.render_width, 1.0f / (float)v.render_height);
+        bind(0, GL_TEXTURE_2D, v.lit);
+        bind(1, GL_TEXTURE_2D, v.depth);
+        fullscreen(v.focused_target, v.render_width, v.render_height);
+        anti_aliasing_input = v.focused;
+    }
 
     gl.UseProgram(v.anti_aliasing_program);
     gl.Uniform1i(0, v.history_valid);
     gl.Uniform3f(1, v.jitter[0], v.jitter[1], 0);   /* geometry moved by minus this, so each sample shows the scene this far over */
     gl.Uniform4f(2, (float)v.width, (float)v.height, 1.0f / (float)v.width, 1.0f / (float)v.height);
-    bind(0, GL_TEXTURE_2D, v.lit);
+    bind(0, GL_TEXTURE_2D, anti_aliasing_input);
     bind(1, GL_TEXTURE_2D, v.history[current ^ 1]);
     bind(2, GL_TEXTURE_2D, v.depth);
     bind(3, GL_TEXTURE_2D, v.motion);
     fullscreen(v.history_target[current], v.width, v.height);
     v.history_valid = 1;
 
-    gl.UseProgram(v.lens_program);
+    gl.UseProgram(v.motion_blur_program);
     gl.Uniform4f(0, (float)v.width, (float)v.height, 1.0f / (float)v.width, 1.0f / (float)v.height);
     bind(0, GL_TEXTURE_2D, v.history[current]);
     bind(1, GL_TEXTURE_2D, v.depth);

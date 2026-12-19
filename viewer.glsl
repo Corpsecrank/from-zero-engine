@@ -1540,42 +1540,35 @@ void main() {
 }
 #endif
 
-#ifdef LENS_FRAGMENT
+#if defined(DEPTH_OF_FIELD_FRAGMENT) || defined(MOTION_BLUR_FRAGMENT)
 /* What a camera adds: depth of field, focused on whatever is at the centre of the screen, and
    motion blur over half a frame (a 180 degree shutter). Gathered, not scattered: each pixel
    takes in the neighbours whose blur reaches it (Jimenez 2014, "Next Generation Post Processing
-   in Call of Duty: Advanced Warfare"). ponytail: no tile pass, so blurred foreground keeps a hard
-   edge over sharp background; add a max-blur tile pass if that shows. */
+   in Call of Duty: Advanced Warfare"). Depth of field runs before the anti-aliasing, on the
+   jittered render with its own depth, so the anti-aliasing averages its noise and the edges
+   that shift with the jitter; after it, they flickered. Motion blur runs after, so the history
+   stays sharp. ponytail: no tile pass, so blurred foreground keeps a hard edge over sharp
+   background; add a max-blur tile pass if that shows. */
 layout(binding = 0) uniform sampler2D image;
 layout(binding = 1) uniform sampler2D depth_map;
 layout(binding = 2) uniform sampler2D motion_map;
-layout(location = 0) uniform vec4 display;   /* the output's size and its inverse; resolution is the render's */
+layout(location = 0) uniform vec4 display;   /* the output's size and its inverse */
 in vec2 uv;
 out vec4 color;
+#endif
+
+#ifdef DEPTH_OF_FIELD_FRAGMENT
 const float APERTURE = 5.0, MOST_BLUR = 8.0;   /* pixels of blur per dioptre away from focus, and the most, at 1080p */
-float blur_at(vec2 at, float focus) {
-    float distance = length(world_from_depth(at, textureLod(depth_map, at, 0.0).r) - camera.xyz);
-    return min(APERTURE * abs(1.0 / focus - 1.0 / distance), MOST_BLUR) * display.y / 1080.0;   /* a thin lens blurs by the difference in 1 / distance */
+float dioptres_at(vec2 at) { return 1.0 / length(world_from_depth(at, textureLod(depth_map, at, 0.0).r) - camera.xyz); }
+float blur_at(vec2 at, float focus) {   /* a thin lens blurs by the difference in 1 / distance */
+    return min(APERTURE * abs(focus - dioptres_at(at)), MOST_BLUR) * display.y / 1080.0;
 }
 void main() {
     color = textureLod(image, uv, 0.0);
     if (!enabled(LENS)) return;
     float noise = pixel_noise(gl_FragCoord.xy);
-
-    float depth = textureLod(depth_map, uv, 0.0).r;
-    vec4 motion = textureLod(motion_map, uv, 0.0);
-    vec4 previous = previous_view_projection * vec4(world_from_depth(uv, depth), 1.0);
-    vec2 moved = (uv - (motion.a > 0.0 ? motion.xy : previous.xy / previous.w * 0.5 + 0.5)) * 0.5;   /* half the frame's motion */
-    float moved_pixels = length(moved * display.xy);
-    if (moved_pixels > 1.0) {
-        moved *= min(moved_pixels, 40.0) / moved_pixels;
-        vec3 sum = vec3(0.0);
-        for (int i = 0; i < 8; i++) sum += textureLod(image, uv - moved * ((float(i) + noise) / 8.0 - 0.5), 0.0).rgb;
-        color.rgb = sum / 8.0;
-        return;
-    }
-
-    float focus = length(world_from_depth(vec2(0.5), textureLod(depth_map, vec2(0.5), 0.0).r) - camera.xyz);
+    float focus = 0.0;   /* averaged over a patch, so focusing near an edge does not swap with the jitter */
+    for (int i = 0; i < 9; i++) focus += dioptres_at(vec2(0.5) + vec2(i % 3 - 1, i / 3 - 1) * 0.02) / 9.0;
     float blur = blur_at(uv, focus);
     if (blur < 0.5) return;
     vec3 sum = color.rgb;
@@ -1588,6 +1581,24 @@ void main() {
         total += reach;
     }
     color.rgb = sum / total;
+}
+#endif
+
+#ifdef MOTION_BLUR_FRAGMENT
+void main() {
+    color = textureLod(image, uv, 0.0);
+    if (!enabled(LENS)) return;
+    float noise = pixel_noise(gl_FragCoord.xy);
+    float depth = textureLod(depth_map, uv, 0.0).r;
+    vec4 motion = textureLod(motion_map, uv, 0.0);
+    vec4 previous = previous_view_projection * vec4(world_from_depth(uv, depth), 1.0);
+    vec2 moved = (uv - (motion.a > 0.0 ? motion.xy : previous.xy / previous.w * 0.5 + 0.5)) * 0.5;   /* half the frame's motion */
+    float moved_pixels = length(moved * display.xy);
+    if (moved_pixels <= 1.0) return;
+    moved *= min(moved_pixels, 40.0) / moved_pixels;
+    vec3 sum = vec3(0.0);
+    for (int i = 0; i < 8; i++) sum += textureLod(image, uv - moved * ((float(i) + noise) / 8.0 - 0.5), 0.0).rgb;
+    color.rgb = sum / 8.0;
 }
 #endif
 
