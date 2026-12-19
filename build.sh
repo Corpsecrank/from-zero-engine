@@ -3,14 +3,14 @@
 # ./build.sh gpu      adds Vulkan and OpenGL; the only outside symbols are driver entry points
 # ./build.sh windows  DX12 build (scratch-engine-dx12.exe); needs lld-link (sudo apt install lld)
 # ./build.sh macos    Metal build, compiled only: linking and running it needs a Mac
-# ./build.sh test     crate physics checks
+# ./build.sh test     crate physics and shader compiler checks
 set -e
 FLAGS="-O2 -Wall -Wextra -ffreestanding -fno-stack-protector"
 LINUX_FLAGS="$FLAGS -nostdlib -fno-pie -no-pie -fno-tree-loop-distribute-patterns -fno-asynchronous-unwind-tables"
 
 case "$1" in
 gpu)
-    cc $LINUX_FLAGS -DGPU_BACKENDS -o scratch-engine-gpu engine.c linux.c vulkan.c opengl.c loaders.c bvh.c physics.c viewer.c \
+    cc $LINUX_FLAGS -DGPU_BACKENDS -o scratch-engine-gpu engine.c linux.c vulkan.c opengl.c loaders.c bvh.c physics.c shader.c glsl.c viewer.c \
        -l:libvulkan.so.1 -l:libEGL.so.1 ;;
 windows)
     command -v lld-link >/dev/null || { echo "The Windows build needs lld-link: sudo apt install lld"; exit 1; }
@@ -39,7 +39,8 @@ macos)
     echo "Compiled build/macos/*.o. Link on a Mac with: cc build/macos/*.o -framework Metal -lobjc -o scratch-engine-metal" ;;
 test)
     mkdir -p build
-    cc -O2 -Wall -Wextra -ffreestanding -o build/physics-test physics_test.c physics.c -lm && build/physics-test ;;
+    cc -O2 -Wall -Wextra -ffreestanding -o build/physics-test physics_test.c physics.c -lm && build/physics-test
+    cc -O2 -Wall -Wextra -ffreestanding -o build/shader-test shader_test.c shader.c && build/shader-test ;;
 *)
     cc $LINUX_FLAGS -static -o scratch-engine engine.c linux.c ;;
 esac

@@ -5,6 +5,7 @@
    mapping. The shaders are in viewer.glsl, built into the program. */
 
 #include "scene.h"
+#include "shader.h"
 #include "gl.h"
 
 extern const char viewer_glsl[];
@@ -219,7 +220,27 @@ static void update_sun(void) {
 
 /* ---------------------------------------------------------------- GPU resources */
 
+static int own_shaders;   /* --own-shaders: each stage through our compiler and back to GLSL, to check the compiler */
+
+static u32 own_shader(u32 kind, const char *stage_name, ShaderStage stage) {
+    static char *text;
+    if (!text) text = allocate_memory(1 << 20);
+    char error[256];
+    const Shader *shader = shader_compile(viewer_glsl, stage_name, stage, error, sizeof error);
+    if (!shader) {
+        print(stage_name), print(": "), print(error), print("\n");
+        fail("our shader compiler refused viewer.glsl");
+    }
+    if (!shader_glsl(shader, text, 1 << 20)) fail("a stage's GLSL did not fit in 1 MB");
+    const char *parts[1] = { text };
+    return gl_shader(kind, 1, parts);
+}
+
 static u32 program(const char *vertex_stage, const char *fragment_stage) {
+    if (own_shaders) {
+        u32 first = fragment_stage ? own_shader(GL_VERTEX_SHADER, vertex_stage, STAGE_VERTEX) : own_shader(GL_COMPUTE_SHADER, vertex_stage, STAGE_COMPUTE);
+        return gl_link(first, fragment_stage ? own_shader(GL_FRAGMENT_SHADER, fragment_stage, STAGE_FRAGMENT) : 0);
+    }
     const char *parts[4] = { "#version 460 core\n#define ", 0, "\n#line 1\n", viewer_glsl };
     parts[1] = vertex_stage;
     u32 first = gl_shader(fragment_stage ? GL_VERTEX_SHADER : GL_COMPUTE_SHADER, 4, parts), second = 0;
@@ -1144,7 +1165,8 @@ static void add_pool(Scene *s) {
         }
 }
 
-int viewer_main(const char *scene_path, int screenshot, int validate) {
+int viewer_main(const char *scene_path, int screenshot, int validate, int own) {
+    own_shaders = own;
     double start = now_seconds();
     load_gltf(scene_path, &v.scene);
     add_pool(&v.scene);

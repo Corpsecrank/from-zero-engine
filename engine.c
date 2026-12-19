@@ -869,6 +869,7 @@ int engine_main(int argument_count, char **arguments) {
     int validate = 0, screenshot = 0, compare = 0;
 #ifdef GPU_BACKENDS
     const char *scene = 0;
+    int own_shaders = 0;
 #endif
     for (int i = 1; i < argument_count; i++) {
         if (text_equal(arguments[i], "--validate")) validate = 1;
@@ -876,6 +877,7 @@ int engine_main(int argument_count, char **arguments) {
         else if (text_equal(arguments[i], "--compare")) compare = 1;
 #ifdef GPU_BACKENDS
         else if (text_equal(arguments[i], "--scene") && i + 1 < argument_count) scene = arguments[++i];
+        else if (text_equal(arguments[i], "--own-shaders")) own_shaders = 1;
 #endif
         else if (text_equal(arguments[i], "--backend") && i + 1 < argument_count) {
             backend = 0;
@@ -891,11 +893,11 @@ int engine_main(int argument_count, char **arguments) {
             }
             i++;
         } else {
-            fail("usage: scratch-engine [--backend name | --scene file.gltf] [--validate] [--screenshot | --compare]");
+            fail("usage: scratch-engine [--backend name | --scene file.gltf [--own-shaders]] [--validate] [--screenshot | --compare]");
         }
     }
 #ifdef GPU_BACKENDS
-    if (scene) return viewer_main(scene, screenshot, validate);
+    if (scene) return viewer_main(scene, screenshot, validate, own_shaders);
 #endif
 
     build_textures();
