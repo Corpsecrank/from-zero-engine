@@ -1494,3 +1494,44 @@ void main() {
     gl_Position = stirring ? vec4((b.position.xz - WAVE_ORIGIN) / WAVE_SIZE * 2.0 - 1.0, 0.0, 1.0) : vec4(2.0, 2.0, 2.0, 1.0);
 }
 #endif
+
+#ifdef FLAME_VERTEX
+/* A flame in each hanging bowl: an upright card turned to face the camera, sitting just under
+   the bowl's light (local lights 1 and on). */
+out vec2 card;   /* x: -1..1 across, y: 0 at the base to 1 at the tip */
+flat out uint fire;
+const float FLAME_WIDTH = 0.26, FLAME_HEIGHT = 0.36;
+void main() {
+    const vec2 CORNERS[6] = vec2[6](vec2(-1, 0), vec2(1, 0), vec2(1, 1), vec2(-1, 0), vec2(1, 1), vec2(-1, 1));
+    card = CORNERS[gl_VertexID];
+    fire = uint(gl_InstanceID) + 1u;
+    vec3 base = light_position[fire].xyz - vec3(0.0, 0.11, 0.0);
+    vec3 toward = camera.xyz - base;
+    vec3 across = normalize(vec3(toward.z, 0.0, -toward.x));
+    gl_Position = view_projection * vec4(base + across * card.x * FLAME_WIDTH * 0.5 + vec3(0.0, card.y * FLAME_HEIGHT, 0.0), 1.0);
+}
+#endif
+
+#ifdef FLAME_FRAGMENT
+/* Fire from noise rising through a teardrop: the noise scrolls upward faster than the flame,
+   bends its edges and tears tongues off the top; colour follows temperature, white-yellow in
+   the core through orange to a dull red where it fades (a blackbody ramp, ponytail: by eye). */
+in vec2 card;
+flat in uint fire;
+out vec4 color;
+void main() {
+    float time = camera.w + float(fire) * 7.3;
+    vec2 rising = vec2(card.x * 1.5, card.y * 2.2 - time * 2.6);
+    float turbulence = fractal_noise(rising * 2.0) - 0.5, flicker = fractal_noise(vec2(time * 1.7, float(fire) * 3.1));
+    float tongues = fractal_noise(vec2(card.x * 4.0, card.y * 3.0 - time * 3.4)) - 0.5;   /* finer, faster: tongues licking off the top */
+    float x = card.x + turbulence * 0.8 * card.y;   /* the higher, the more it sways */
+    float y = card.y * (0.8 + 0.4 * flicker) + turbulence * 0.3 + tongues * 0.6 * card.y;
+    float width = 0.85 * pow(clamp(1.0 - y, 0.0, 1.0), 0.8) * sqrt(clamp(y * 4.0, 0.0, 1.0));
+    float heat = clamp(1.0 - abs(x) / max(width, 1e-3), 0.0, 1.0) * clamp(1.0 - y * 0.9, 0.0, 1.0);
+    heat *= smoothstep(0.0, 0.08, card.y);   /* the base sits in the bowl */
+    vec3 fire_color = mix(vec3(0.9, 0.12, 0.02), vec3(1.0, 0.55, 0.12), smoothstep(0.1, 0.45, heat));
+    fire_color = mix(fire_color, vec3(1.0, 0.92, 0.7), smoothstep(0.55, 0.9, heat));
+    float brightness = luminance(light_color[fire].rgb) / 2.2;   /* the light's flicker */
+    color = vec4(fire_color * smoothstep(0.02, 0.3, heat) * heat * 14.0 * brightness, 0.0);
+}
+#endif

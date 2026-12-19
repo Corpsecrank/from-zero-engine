@@ -60,7 +60,7 @@ static struct {
     u32 *image_textures, white_texture, flat_normal_texture;
     u32 fog_program, fog, fog_target;
     u32 light_shadow_program, light_shadows, light_shadow_target, reflection_program, reflections;
-    u32 ball_program, ball_shadow_program, wake_program, ball_buffer, motion, shadow_static, shadow_static_target;
+    u32 flame_program, ball_program, ball_shadow_program, wake_program, ball_buffer, motion, shadow_static, shadow_static_target;
     Bvh bvh;   /* kept on the CPU too, for the physics */
     Ball balls[MAX_BALLS];
     float previous_balls[MAX_BALLS][7];   /* position and orientation at the last frame, for motion vectors */
@@ -454,6 +454,7 @@ static void create_programs(void) {
     v.shadow_program = program("SCENE_VERTEX", "SHADOW_FRAGMENT");
     v.gbuffer_program = program("SCENE_VERTEX", "GBUFFER_FRAGMENT");
     v.spray_program = program("SPRAY_VERTEX", "SPRAY_FRAGMENT");
+    v.flame_program = program("FLAME_VERTEX", "FLAME_FRAGMENT");
     v.light_shadow_program = program("SCENE_VERTEX", "LIGHT_SHADOW_FRAGMENT");
     v.ball_program = program("BALL_VERTEX", "BALL_FRAGMENT");
     v.ball_shadow_program = program("BALL_VERTEX", "BALL_SHADOW_FRAGMENT");
@@ -728,6 +729,9 @@ static void draw_spray(u32 current) {
     bind(5, GL_TEXTURE_2D, v.fog);
     bind(6, GL_TEXTURE_2D, v.wave[v.wave_current]);
     gl.DrawArraysInstanced(GL_TRIANGLES, 0, 6, SPRAY_DROPLETS + FOAM_BUBBLES);   /* drops and bubbles, two triangles each */
+    gl.BlendFunc(GL_ONE, GL_ONE);   /* fire only adds light */
+    gl.UseProgram(v.flame_program);
+    gl.DrawArraysInstanced(GL_TRIANGLES, 0, 6, LIGHT_COUNT - 1);   /* every light after the lantern is a fire */
     gl.Disable(GL_BLEND);
     gl.DepthMask(1);
     gl.Disable(GL_DEPTH_TEST);
@@ -964,7 +968,7 @@ static void print_milliseconds(const char *label, double seconds) {
 
 /* Sponza has no water, so the viewer adds a stone basin of it down the courtyard. */
 #define POOL_BOXES 6
-#define GLOWS 5   /* the lantern and the four fires */
+#define GLOWS 1   /* the lantern; the fires are drawn as flames by draw_spray */
 #define POOL_VERTICES ((POOL_BOXES + GLOWS) * 24 + 4)   /* the boxes, the glowing ones, the water */
 #define POOL_INDICES ((POOL_BOXES + GLOWS) * 36 + 6)
 
@@ -1053,11 +1057,6 @@ static void add_pool(Scene *s) {
     lantern->first_index = s->index_count;
     const float lantern_low[3] = { -0.58f, 1.0f, 0.41f }, lantern_high[3] = { -0.42f, 1.16f, 0.57f };   /* LAMP in viewer.glsl is its centre */
     add_box(s, lantern_low, lantern_high);
-    for (u32 i = 1; i < LIGHT_COUNT; i++) {   /* a flame low in each hanging bowl, under its light */
-        const float *at = LIGHTS[i].position;
-        float low[3] = { at[0] - 0.05f, at[1] - 0.12f, at[2] - 0.05f }, high[3] = { at[0] + 0.05f, at[1] - 0.04f, at[2] + 0.05f };
-        add_box(s, low, high);
-    }
     lantern->index_count = 36 * GLOWS;
     lantern->material = s->material_count++;
 
