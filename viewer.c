@@ -45,6 +45,7 @@ static struct {
     u32 shadow_target, gbuffer_target, occlusion_target, lit_target, history_target[2], bloom_target[BLOOM_LEVELS];
     u32 output_target, scratch_target;
     FrameUniforms uniforms;
+    float jitter[2];   /* this frame's sample offset, in pixels */
     float camera[3], yaw, pitch, sun_elevation, sun_azimuth, unjittered[16], exposure_adaptation;
     int sun_changed, history_valid, probes_fresh;
 } v;
@@ -137,8 +138,10 @@ static void update_camera_matrices(void) {
     multiply(v.unjittered, projection, view);
     if (v.features & ANTI_ALIASING) {   /* a different sub-pixel offset each frame, 16 in a cycle */
         u32 sample = v.frame_number % 16 + 1;
-        projection[8] = (halton(sample, 2) - 0.5f) * 2.0f / (float)v.width;
-        projection[9] = (halton(sample, 3) - 0.5f) * 2.0f / (float)v.height;
+        v.jitter[0] = halton(sample, 2) - 0.5f;
+        v.jitter[1] = halton(sample, 3) - 0.5f;
+        projection[8] = v.jitter[0] * 2.0f / (float)v.width;
+        projection[9] = v.jitter[1] * 2.0f / (float)v.height;
     }
     multiply(v.uniforms.view_projection, projection, view);
     invert(v.uniforms.inverse_view_projection, v.uniforms.view_projection);
@@ -546,6 +549,7 @@ static void render_frame(float seconds) {
     u32 current = v.frame_number & 1;
     gl.UseProgram(v.anti_aliasing_program);
     gl.Uniform1i(0, v.history_valid);
+    gl.Uniform3f(1, v.jitter[0], v.jitter[1], 0);   /* geometry moved by minus this, so each sample shows the scene this far over */
     bind(0, GL_TEXTURE_2D, v.lit);
     bind(1, GL_TEXTURE_2D, v.history[current ^ 1]);
     bind(2, GL_TEXTURE_2D, v.depth);

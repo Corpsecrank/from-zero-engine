@@ -637,6 +637,7 @@ layout(binding = 0) uniform sampler2D current_map;
 layout(binding = 1) uniform sampler2D history_map;
 layout(binding = 2) uniform sampler2D depth_map;
 layout(location = 0) uniform int history_valid;
+layout(location = 1) uniform vec3 jitter;   /* where this frame's samples sit, in pixels from each pixel's centre */
 in vec2 uv;
 out vec4 color;
 
@@ -663,11 +664,22 @@ vec3 history_sample(vec2 at) {   /* Catmull-Rom filtering in five bilinear reads
 
 void main() {
     ivec2 pixel = ivec2(gl_FragCoord.xy);
-    vec3 current = texelFetch(current_map, pixel, 0).rgb;
     if (!enabled(ANTI_ALIASING) || history_valid == 0) {
-        color = vec4(current, 1.0);
+        color = vec4(texelFetch(current_map, pixel, 0).rgb, 1.0);
         return;
     }
+    /* Rebuild this pixel's centre from the jittered samples around it, weighted by distance,
+       so the sub-pixel jitter does not make the image tremble. */
+    vec3 current = vec3(0.0);
+    float current_weight = 0.0;
+    for (int y = -1; y <= 1; y++)
+        for (int x = -1; x <= 1; x++) {
+            vec2 offset = vec2(x, y) + jitter.xy;
+            float w = exp(-2.29 * dot(offset, offset));   /* Gaussian fit to Blackman-Harris */
+            current += max(texelFetch(current_map, clamp(pixel + ivec2(x, y), ivec2(0), ivec2(resolution.xy) - 1), 0).rgb, 0.0) * w;
+            current_weight += w;
+        }
+    current /= current_weight;
     float closest = 1.0;   /* follow the nearest surface around the pixel, so edges move with their object */
     ivec2 closest_pixel = pixel;
     vec3 mean = vec3(0.0), square = vec3(0.0);
