@@ -17,6 +17,7 @@ typedef struct {
     float base_color_factor[4], metallic, roughness, alpha_cutoff;
     u32 alpha_mask;   /* glTF alphaMode MASK: cut out below alpha_cutoff */
     u32 double_sided;
+    u32 water;        /* not from glTF: the viewer's own pool, shaded with moving ripples */
 } Material;
 
 typedef struct {

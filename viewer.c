@@ -426,7 +426,7 @@ static void draw_scene(int shadow_pass) {
             bind(2, GL_TEXTURE_2D, m->metallic_roughness >= 0 ? v.image_textures[m->metallic_roughness] : v.white_texture);
         }
         gl.Uniform4f(1, m->base_color_factor[0], m->base_color_factor[1], m->base_color_factor[2], m->base_color_factor[3]);
-        gl.Uniform3f(2, m->metallic, m->roughness, m->alpha_mask ? m->alpha_cutoff : 0.0f);
+        gl.Uniform3f(2, m->metallic, m->roughness, m->water ? -1.0f : m->alpha_mask ? m->alpha_cutoff : 0.0f);
         gl.DrawElements(GL_TRIANGLES, (i32)p->index_count, GL_UNSIGNED_INT, (const void *)((u64)p->first_index * 4));
     }
 }
@@ -626,6 +626,7 @@ static const Viewpoint VIEWPOINTS[] = {   /* for screenshots */
     { -6.0f, 1.6f, -0.4f, 1.5708f, 0.42f },    /* courtyard, looking up the galleries */
     { 0.5f, 1.4f, 0.0f, 0.0f, 1.15f },         /* straight up at the sky */
     { 6.0f, 6.4f, 4.6f, -0.9f, -0.35f },       /* from the gallery, down into the courtyard */
+    { 2.9f, 0.8f, -0.75f, -1.42f, -0.08f },    /* low along the pool */
 };
 
 static void place_camera(const Viewpoint *at) {
@@ -691,9 +692,107 @@ static void print_milliseconds(const char *label, double seconds) {
     print(" ms\n");
 }
 
+/* ---------------------------------------------------------------- the pool */
+
+/* Sponza has no water, so the viewer adds a stone basin of it down the courtyard. */
+#define POOL_BOXES 5
+#define POOL_VERTICES (POOL_BOXES * 24 + 4)
+#define POOL_INDICES (POOL_BOXES * 36 + 6)
+
+static void add_quad(Scene *s, const float corner[4][3], const float normal[3]) {
+    u32 first = s->vertex_count;
+    for (int i = 0; i < 4; i++) {
+        SceneVertex *vertex = &s->vertices[s->vertex_count++];
+        memcpy(vertex->position, corner[i], sizeof vertex->position);
+        memcpy(vertex->normal, normal, sizeof vertex->normal);
+        int along = normal[0] != 0 ? 2 : 0, up = normal[1] != 0 ? 2 : 1;   /* texture laid on the face's own plane */
+        vertex->uv[0] = corner[i][along] * 0.5f;
+        vertex->uv[1] = corner[i][up] * 0.5f;
+    }
+    static const u32 ORDER[6] = { 0, 1, 2, 0, 2, 3 };
+    for (int i = 0; i < 6; i++) s->indices[s->index_count++] = first + ORDER[i];
+}
+
+static void add_box(Scene *s, const float low[3], const float high[3]) {
+    for (int axis = 0; axis < 3; axis++)
+        for (int side = 0; side < 2; side++) {
+            int a = (axis + 1) % 3, b = (axis + 2) % 3;
+            float normal[3] = { 0, 0, 0 }, corner[4][3];
+            normal[axis] = side ? 1.0f : -1.0f;
+            for (int i = 0; i < 4; i++) {
+                int u = i == 1 || i == 2, w = i >= 2;
+                if (!side) u = !u;   /* both faces wind counter-clockwise seen from outside */
+                corner[i][axis] = side ? high[axis] : low[axis];
+                corner[i][a] = u ? high[a] : low[a];
+                corner[i][b] = w ? high[b] : low[b];
+            }
+            add_quad(s, corner, normal);
+        }
+}
+
+static void grow(void **array, u64 old_bytes, u64 new_bytes) {
+    void *bigger = allocate_memory(new_bytes);
+    memcpy(bigger, *array, old_bytes);
+    *array = bigger;   /* ponytail: the old arrays stay mapped; this happens once */
+}
+
+static void add_pool(Scene *s) {
+    /* The basin wears the floor's stone: the material of the widest primitive at ground level. */
+    u32 stone = 0;
+    float widest = 0;
+    for (u32 i = 0; i < s->primitive_count; i++) {
+        const Primitive *p = &s->primitives[i];
+        float area = (p->bounds_max[0] - p->bounds_min[0]) * (p->bounds_max[2] - p->bounds_min[2]);
+        if (p->bounds_max[1] < 0.5f && area > widest) widest = area, stone = p->material;
+    }
+    grow((void **)&s->vertices, (u64)s->vertex_count * sizeof(SceneVertex), (u64)(s->vertex_count + POOL_VERTICES) * sizeof(SceneVertex));
+    grow((void **)&s->indices, (u64)s->index_count * 4, (u64)(s->index_count + POOL_INDICES) * 4);
+    grow((void **)&s->primitives, (u64)s->primitive_count * sizeof(Primitive), (u64)(s->primitive_count + 2) * sizeof(Primitive));
+    grow((void **)&s->materials, (u64)s->material_count * sizeof(Material), (u64)(s->material_count + 1) * sizeof(Material));
+
+    /* down the middle of the courtyard, clear of the plant pots on either side */
+    const float x0 = -2.7f, x1 = 1.7f, z0 = -1.1f, z1 = 0.6f, rim = 0.45f, wall = 0.22f, water = 0.36f;
+    const float boxes[POOL_BOXES][2][3] = {
+        { { x0, 0, z0 }, { x1, rim, z0 + wall } },
+        { { x0, 0, z1 - wall }, { x1, rim, z1 } },
+        { { x0, 0, z0 + wall }, { x0 + wall, rim, z1 - wall } },
+        { { x1 - wall, 0, z0 + wall }, { x1, rim, z1 - wall } },
+        { { -0.6f, 0, -0.4f }, { -0.4f, 1.1f, -0.1f } },   /* a plinth standing in the water */
+    };
+    Primitive *basin = &s->primitives[s->primitive_count++];
+    basin->first_index = s->index_count;
+    for (int i = 0; i < POOL_BOXES; i++) add_box(s, boxes[i][0], boxes[i][1]);
+    basin->index_count = s->index_count - basin->first_index;
+    basin->material = stone;
+
+    Material *pool_water = &s->materials[s->material_count];
+    *pool_water = (Material){ .base_color = -1, .normal = -1, .metallic_roughness = -1,
+                              .base_color_factor = { 0.02f, 0.035f, 0.03f, 1 }, .roughness = 0.02f, .water = 1 };
+    Primitive *surface = &s->primitives[s->primitive_count++];
+    surface->first_index = s->index_count;
+    const float corner[4][3] = { { x0 + wall, water, z0 + wall }, { x0 + wall, water, z1 - wall },
+                                 { x1 - wall, water, z1 - wall }, { x1 - wall, water, z0 + wall } };
+    const float up[3] = { 0, 1, 0 };
+    add_quad(s, corner, up);
+    surface->index_count = 6;
+    surface->material = s->material_count++;
+
+    for (u32 i = s->primitive_count - 2; i < s->primitive_count; i++)
+        for (int axis = 0; axis < 3; axis++) {
+            Primitive *p = &s->primitives[i];
+            p->bounds_min[axis] = 1e30f, p->bounds_max[axis] = -1e30f;
+            for (u32 k = p->first_index; k < p->first_index + p->index_count; k++) {
+                float value = s->vertices[s->indices[k]].position[axis];
+                if (value < p->bounds_min[axis]) p->bounds_min[axis] = value;
+                if (value > p->bounds_max[axis]) p->bounds_max[axis] = value;
+            }
+        }
+}
+
 int viewer_main(const char *scene_path, int screenshot, int validate) {
     double start = now_seconds();
     load_gltf(scene_path, &v.scene);
+    add_pool(&v.scene);
     print("Loaded ");
     print_number(v.scene.index_count / 3);
     print(" triangles, ");

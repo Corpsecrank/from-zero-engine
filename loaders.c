@@ -862,7 +862,7 @@ void load_gltf(const char *path, Scene *scene) {
     scene->material_count = materials && materials->count ? materials->count : 1;
     scene->images = allocate_memory(scene->image_count * sizeof(Image) + 1);
     scene->materials = allocate_memory(scene->material_count * sizeof(Material));
-    scene->materials[0] = (Material){ -1, -1, -1, { 1, 1, 1, 1 }, 0, 1, 0.5f, 0, 0 };   /* used when there are none */
+    scene->materials[0] = (Material){ -1, -1, -1, { 1, 1, 1, 1 }, 0, 1, 0.5f, 0, 0, 0 };   /* used when there are none */
     for (u32 i = 0; materials && i < materials->count; i++) load_material(&scene->materials[i], element(materials, i));
 
     gltf.counting = 1;

@@ -244,7 +244,7 @@ void main() {   /* one triangle that covers the screen */
 #if defined(GBUFFER_FRAGMENT) || defined(SHADOW_FRAGMENT)
 layout(binding = 0) uniform sampler2D base_color_map;
 layout(location = 1) uniform vec4 base_color_factor;
-layout(location = 2) uniform vec3 material;   /* metallic, roughness, alpha cutoff (0: opaque) */
+layout(location = 2) uniform vec3 material;   /* metallic, roughness, alpha cutoff (0: opaque, -1: water) */
 in vec3 world_position;
 in vec3 world_normal;
 in vec2 uv;
@@ -271,7 +271,25 @@ mat3 cotangent_frame(vec3 n, vec3 p, vec2 texcoord) {
     return mat3(t * scale, -b * scale, n);   /* glTF's v runs down the image, its green channel up */
 }
 
+/* Ripples: a few travelling waves summed, their slopes giving the surface normal. */
+vec3 water_normal(vec2 p, float time) {
+    const vec4 WAVES[4] = vec4[4](vec4(0.8, 0.6, 9.0, 1.3), vec4(-0.5, 0.9, 13.0, 1.7),
+                                  vec4(0.95, -0.3, 21.0, 2.3), vec4(-0.7, -0.7, 31.0, 2.9));   /* direction, wavenumber, speed */
+    vec2 slope = vec2(0.0);
+    for (int i = 0; i < 4; i++) {
+        vec2 direction = normalize(WAVES[i].xy);
+        float k = WAVES[i].z, amplitude = 0.012 / k;
+        slope += direction * k * amplitude * cos(dot(direction, p) * k - time * WAVES[i].w);
+    }
+    return normalize(vec3(-slope.x, 1.0, -slope.y));
+}
+
 void main() {
+    if (material.z < 0.0) {   /* water: dark, nearly a mirror; reflections and Fresnel do the rest */
+        out_albedo_metallic = vec4(base_color_factor.rgb, 0.0);
+        out_normal_roughness = vec4(water_normal(world_position.xz, camera.w), material.y);
+        return;
+    }
     vec3 n = normalize(world_normal);
     if (!gl_FrontFacing) n = -n;
     mat3 frame = cotangent_frame(n, world_position, uv);
