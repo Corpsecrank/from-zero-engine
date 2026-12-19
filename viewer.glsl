@@ -57,7 +57,7 @@ void spout_throw(uint droplet, out vec3 velocity0, out float flight) {
     flight = (up + sqrt(up * up + 2.0 * GRAVITY * (SPOUT.y - WATER_LEVEL))) / GRAVITY;
 }
 float since_launch(uint droplet, float flight, float time) { return mod(time + random(droplet, 3u) * flight, flight); }
-const uint SHADOWS = 1u, AMBIENT_OCCLUSION = 2u, INDIRECT = 4u, BLOOM = 8u, ANTI_ALIASING = 16u, FOG = 32u, REFLECTIONS = 64u;
+const uint SHADOWS = 1u, AMBIENT_OCCLUSION = 2u, INDIRECT = 4u, BLOOM = 8u, ANTI_ALIASING = 16u, FOG = 32u, REFLECTIONS = 64u, LENS = 128u;
 bool enabled(uint feature) { return (options.x & feature) != 0u; }
 
 /* A per-pixel noise value in 0..1 that changes every frame; anti-aliasing averages it away. */
@@ -1533,5 +1533,55 @@ void main() {
     fire_color = mix(fire_color, vec3(1.0, 0.92, 0.7), smoothstep(0.55, 0.9, heat));
     float brightness = luminance(light_color[fire].rgb) / 2.2;   /* the light's flicker */
     color = vec4(fire_color * smoothstep(0.02, 0.3, heat) * heat * 14.0 * brightness, 0.0);
+}
+#endif
+
+#ifdef LENS_FRAGMENT
+/* What a camera adds: depth of field, focused on whatever is at the centre of the screen, and
+   motion blur over half a frame (a 180 degree shutter). Gathered, not scattered: each pixel
+   takes in the neighbours whose blur reaches it (Jimenez 2014, "Next Generation Post Processing
+   in Call of Duty: Advanced Warfare"). ponytail: no tile pass, so blurred foreground keeps a hard
+   edge over sharp background; add a max-blur tile pass if that shows. */
+layout(binding = 0) uniform sampler2D image;
+layout(binding = 1) uniform sampler2D depth_map;
+layout(binding = 2) uniform sampler2D motion_map;
+in vec2 uv;
+out vec4 color;
+const float APERTURE = 7.0, MOST_BLUR = 9.0;   /* pixels of blur, far from focus at 1080p */
+float blur_at(vec2 at, float focus) {
+    float distance = length(world_from_depth(at, textureLod(depth_map, at, 0.0).r) - camera.xyz);
+    return min(APERTURE * abs(1.0 - focus / distance), MOST_BLUR) * resolution.y / 1080.0;
+}
+void main() {
+    color = textureLod(image, uv, 0.0);
+    if (!enabled(LENS)) return;
+    float noise = pixel_noise(gl_FragCoord.xy);
+
+    float depth = textureLod(depth_map, uv, 0.0).r;
+    vec4 motion = texelFetch(motion_map, ivec2(gl_FragCoord.xy), 0);
+    vec4 previous = previous_view_projection * vec4(world_from_depth(uv, depth), 1.0);
+    vec2 moved = (uv - (motion.a > 0.0 ? motion.xy : previous.xy / previous.w * 0.5 + 0.5)) * 0.5;   /* half the frame's motion */
+    float moved_pixels = length(moved * resolution.xy);
+    if (moved_pixels > 1.0) {
+        moved *= min(moved_pixels, 40.0) / moved_pixels;
+        vec3 sum = vec3(0.0);
+        for (int i = 0; i < 8; i++) sum += textureLod(image, uv - moved * ((float(i) + noise) / 8.0 - 0.5), 0.0).rgb;
+        color.rgb = sum / 8.0;
+        return;
+    }
+
+    float focus = length(world_from_depth(vec2(0.5), textureLod(depth_map, vec2(0.5), 0.0).r) - camera.xyz);
+    float blur = blur_at(uv, focus);
+    if (blur < 0.5) return;
+    vec3 sum = color.rgb;
+    float total = 1.0;
+    for (int i = 0; i < 16; i++) {   /* a golden-angle spiral filling the blur disc */
+        float r = sqrt((float(i) + noise) / 16.0) * blur, angle = float(i) * 2.39996 + noise * 6.2832;
+        vec2 at = uv + vec2(cos(angle), sin(angle)) * r * resolution.zw;
+        float reach = clamp(blur_at(at, focus) - r + 1.0, 0.0, 1.0);   /* only neighbours blurred enough to reach here */
+        sum += textureLod(image, at, 0.0).rgb * reach;
+        total += reach;
+    }
+    color.rgb = sum / total;
 }
 #endif

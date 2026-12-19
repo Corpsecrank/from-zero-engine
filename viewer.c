@@ -32,7 +32,7 @@ __asm__(".section .rodata\n.global viewer_glsl\n.hidden viewer_glsl\nviewer_glsl
 #define WAVE_HEIGHT 163
 #define WAVE_STEP (1.0f / 240.0f)
 
-enum { SHADOWS = 1, AMBIENT_OCCLUSION = 2, INDIRECT = 4, BLOOM = 8, ANTI_ALIASING = 16, FOG = 32, REFLECTIONS = 64 };
+enum { SHADOWS = 1, AMBIENT_OCCLUSION = 2, INDIRECT = 4, BLOOM = 8, ANTI_ALIASING = 16, FOG = 32, REFLECTIONS = 64, LENS = 128 };
 
 typedef struct {   /* matches FrameUniforms in viewer.glsl (std140) */
     float view_projection[16], inverse_view_projection[16], previous_view_projection[16], shadow_matrix[16];
@@ -60,7 +60,7 @@ static struct {
     u32 *image_textures, white_texture, flat_normal_texture;
     u32 fog_program, fog, fog_target;
     u32 light_shadow_program, light_shadows, light_shadow_target, reflection_program, reflections;
-    u32 flame_program, ball_program, ball_shadow_program, wake_program, ball_buffer, motion, shadow_static, shadow_static_target;
+    u32 lens_program, lens_target, flame_program, ball_program, ball_shadow_program, wake_program, ball_buffer, motion, shadow_static, shadow_static_target;
     Bvh bvh;   /* kept on the CPU too, for the physics */
     Ball balls[MAX_BALLS];
     float previous_balls[MAX_BALLS][7];   /* position and orientation at the last frame, for motion vectors */
@@ -75,7 +75,7 @@ static struct {
     u32 material_color_program, probe_trace_program, probe_irradiance_program, probe_distance_program;
     u32 bvh_buffers[2], material_colors, probe_states, ray_results, irradiance_atlas, distance_atlas;
     u32 probe_total, probe_step, probes_updated, random;
-    u32 shadow_map, sky_cube, specular_cube, albedo, normal, depth, occlusion, lit, history[2], bloom[BLOOM_LEVELS], output;
+    u32 shadow_map, sky_cube, specular_cube, albedo, normal, depth, occlusion, lit, history[2], lens, bloom[BLOOM_LEVELS], output;
     u32 shadow_target, gbuffer_target, occlusion_target, lit_target, history_target[2], bloom_target[BLOOM_LEVELS];
     u32 output_target, scratch_target, spray_target;
     u32 shown[3], shown_target[3], shown_count;
@@ -345,6 +345,8 @@ static void create_targets(void) {
         v.history[i] = texture(GL_TEXTURE_2D, GL_RGBA16F, w, h, 1, GL_LINEAR);
         v.history_target[i] = target(1, &v.history[i], 0);
     }
+    v.lens = texture(GL_TEXTURE_2D, GL_RGBA16F, w, h, 1, GL_LINEAR);   /* the anti-aliased image through the lens: blurred where out of focus or moving */
+    v.lens_target = target(1, &v.lens, 0);
     for (int i = 0; i < BLOOM_LEVELS; i++) {
         v.bloom[i] = texture(GL_TEXTURE_2D, GL_R11F_G11F_B10F, w >> (i + 1), h >> (i + 1), 1, GL_LINEAR);
         v.bloom_target[i] = target(1, &v.bloom[i], 0);
@@ -455,6 +457,7 @@ static void create_programs(void) {
     v.gbuffer_program = program("SCENE_VERTEX", "GBUFFER_FRAGMENT");
     v.spray_program = program("SPRAY_VERTEX", "SPRAY_FRAGMENT");
     v.flame_program = program("FLAME_VERTEX", "FLAME_FRAGMENT");
+    v.lens_program = program("FULLSCREEN_VERTEX", "LENS_FRAGMENT");
     v.light_shadow_program = program("SCENE_VERTEX", "LIGHT_SHADOW_FRAGMENT");
     v.ball_program = program("BALL_VERTEX", "BALL_FRAGMENT");
     v.ball_shadow_program = program("BALL_VERTEX", "BALL_SHADOW_FRAGMENT");
@@ -838,10 +841,16 @@ static void render_frame(float seconds) {
     fullscreen(v.history_target[current], v.width, v.height);
     v.history_valid = 1;
 
+    gl.UseProgram(v.lens_program);
+    bind(0, GL_TEXTURE_2D, v.history[current]);
+    bind(1, GL_TEXTURE_2D, v.depth);
+    bind(2, GL_TEXTURE_2D, v.motion);
+    fullscreen(v.lens_target, v.width, v.height);
+
     gl.UseProgram(v.bloom_down_program);
     for (int i = 0; i < BLOOM_LEVELS; i++) {
         gl.Uniform1i(0, i == 0);
-        bind(0, GL_TEXTURE_2D, i == 0 ? v.history[current] : v.bloom[i - 1]);
+        bind(0, GL_TEXTURE_2D, i == 0 ? v.lens : v.bloom[i - 1]);
         fullscreen(v.bloom_target[i], v.width >> (i + 1), v.height >> (i + 1));
     }
     gl.UseProgram(v.bloom_up_program);
@@ -860,7 +869,7 @@ static void render_frame(float seconds) {
     gl.MemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
     gl.UseProgram(v.final_program);
-    bind(0, GL_TEXTURE_2D, v.history[current]);
+    bind(0, GL_TEXTURE_2D, v.lens);
     bind(1, GL_TEXTURE_2D, v.bloom[0]);
     fullscreen(v.output_target, v.width, v.height);
     v.frame_number++;
@@ -931,10 +940,11 @@ static void move_camera(float dt) {
 }
 
 static void toggle_features(void) {   /* number keys switch each effect, to see what it adds */
-    static u8 was_down[8];
-    static const u32 FEATURE_FOR_KEY[8] = { 0, SHADOWS, AMBIENT_OCCLUSION, INDIRECT, BLOOM, ANTI_ALIASING, FOG, REFLECTIONS };
-    static const char *const NAMES[8] = { "", "shadows", "ambient occlusion", "indirect light", "bloom", "anti-aliasing", "fog", "reflections" };
-    for (u32 key = 1; key <= 7; key++) {
+    static u8 was_down[9];
+    static const u32 FEATURE_FOR_KEY[9] = { 0, SHADOWS, AMBIENT_OCCLUSION, INDIRECT, BLOOM, ANTI_ALIASING, FOG, REFLECTIONS, LENS };
+    static const char *const NAMES[9] = { "", "shadows", "ambient occlusion", "indirect light", "bloom", "anti-aliasing", "fog", "reflections",
+                                          "depth of field and motion blur" };
+    for (u32 key = 1; key <= 8; key++) {
         u8 down = input.down[key + 1];   /* evdev: the 1 key is code 2 */
         if (down && !was_down[key]) {
             v.features ^= FEATURE_FOR_KEY[key];
@@ -1094,7 +1104,7 @@ int viewer_main(const char *scene_path, int screenshot, int validate) {
     v.random = 0x9E3779B9u;
     render_light_shadows();
     create_indirect_lighting();
-    v.features = SHADOWS | AMBIENT_OCCLUSION | INDIRECT | BLOOM | ANTI_ALIASING | FOG | REFLECTIONS;
+    v.features = SHADOWS | AMBIENT_OCCLUSION | INDIRECT | BLOOM | ANTI_ALIASING | FOG | REFLECTIONS | LENS;
     v.sun_elevation = 1.2f;
     v.sun_azimuth = 1.2f;
     update_sun();
@@ -1137,7 +1147,7 @@ int viewer_main(const char *scene_path, int screenshot, int validate) {
             save_view(WITHOUT[i].path);
         }
         /* The arcade and the pool at dusk, lit by the fires and the lantern. */
-        v.features = SHADOWS | AMBIENT_OCCLUSION | INDIRECT | BLOOM | ANTI_ALIASING | FOG | REFLECTIONS;
+        v.features = SHADOWS | AMBIENT_OCCLUSION | INDIRECT | BLOOM | ANTI_ALIASING | FOG | REFLECTIONS | LENS;
         v.sun_elevation = 0.03f;
         update_sun();
         static const struct { u32 view; const char *path; } DUSK[] = { { 8, "Scene View 9 At Dusk.png" }, { 1, "Scene View 2 At Dusk.png" }, { 6, "Scene View 7 At Dusk.png" } };
@@ -1162,7 +1172,7 @@ int viewer_main(const char *scene_path, int screenshot, int validate) {
         }
         print(v.shown_count ? "Frames go straight from the GPU to the screen\n" : "Frames are copied through the CPU\n");
         print("WASD move, Q/E down/up, Shift faster, drag to look, arrow keys move the sun,\n"
-              "1-7 switch shadows, ambient occlusion, indirect light, bloom, anti-aliasing, fog, reflections. F throws a ball, F12 screenshot, Esc quit.\n");
+              "1-8 switch shadows, ambient occlusion, indirect light, bloom, anti-aliasing, fog, reflections, depth of field and motion blur. F throws a ball, F12 screenshot, Esc quit.\n");
         place_camera(&VIEWPOINTS[0]);
         double last = now_seconds(), fps_timer = last;
         float smooth_dt = 1.0f / 60.0f;
