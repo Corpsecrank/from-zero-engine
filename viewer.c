@@ -19,7 +19,7 @@ __asm__(".section .rodata\n.global viewer_glsl\n.hidden viewer_glsl\nviewer_glsl
 #define PROBE_TILES_PER_ROW 128
 #define NEAR 0.05f
 #define FAR 200.0f
-#define SPRAY_DROPLETS 4200     /* the first 3000 leave the spout (SPOUT_DROPLETS in viewer.glsl), the rest splash */
+#define SPRAY_DROPLETS 6000     /* the first 3000 leave the spout (SPOUT_DROPLETS in viewer.glsl), the rest splash */
 
 enum { SHADOWS = 1, AMBIENT_OCCLUSION = 2, INDIRECT = 4, BLOOM = 8, ANTI_ALIASING = 16, FOG = 32, REFLECTIONS = 64 };
 
@@ -430,7 +430,7 @@ static void draw_scene(int shadow_pass) {
             bind(2, GL_TEXTURE_2D, m->metallic_roughness >= 0 ? v.image_textures[m->metallic_roughness] : v.white_texture);
         }
         gl.Uniform4f(1, m->base_color_factor[0], m->base_color_factor[1], m->base_color_factor[2], m->base_color_factor[3]);
-        gl.Uniform3f(2, m->metallic, m->roughness, m->water ? -1.0f : m->alpha_mask ? m->alpha_cutoff : 0.0f);
+        gl.Uniform3f(2, m->metallic, m->roughness, m->water ? -1.0f : m->lamp ? -2.0f : m->alpha_mask ? m->alpha_cutoff : 0.0f);
         gl.DrawElements(GL_TRIANGLES, (i32)p->index_count, GL_UNSIGNED_INT, (const void *)((u64)p->first_index * 4));
     }
 }
@@ -721,9 +721,9 @@ static void print_milliseconds(const char *label, double seconds) {
 /* ---------------------------------------------------------------- the pool */
 
 /* Sponza has no water, so the viewer adds a stone basin of it down the courtyard. */
-#define POOL_BOXES 5
-#define POOL_VERTICES (POOL_BOXES * 24 + 4)
-#define POOL_INDICES (POOL_BOXES * 36 + 6)
+#define POOL_BOXES 6
+#define POOL_VERTICES ((POOL_BOXES + 1) * 24 + 4)   /* the boxes, the lantern, the water */
+#define POOL_INDICES ((POOL_BOXES + 1) * 36 + 6)
 
 static void add_quad(Scene *s, const float corner[4][3], const float normal[3]) {
     u32 first = s->vertex_count;
@@ -773,8 +773,8 @@ static void add_pool(Scene *s) {
     }
     grow((void **)&s->vertices, (u64)s->vertex_count * sizeof(SceneVertex), (u64)(s->vertex_count + POOL_VERTICES) * sizeof(SceneVertex));
     grow((void **)&s->indices, (u64)s->index_count * 4, (u64)(s->index_count + POOL_INDICES) * 4);
-    grow((void **)&s->primitives, (u64)s->primitive_count * sizeof(Primitive), (u64)(s->primitive_count + 2) * sizeof(Primitive));
-    grow((void **)&s->materials, (u64)s->material_count * sizeof(Material), (u64)(s->material_count + 1) * sizeof(Material));
+    grow((void **)&s->primitives, (u64)s->primitive_count * sizeof(Primitive), (u64)(s->primitive_count + 3) * sizeof(Primitive));
+    grow((void **)&s->materials, (u64)s->material_count * sizeof(Material), (u64)(s->material_count + 2) * sizeof(Material));
 
     /* down the middle of the courtyard, clear of the plant pots on either side */
     const float x0 = -2.7f, x1 = 1.7f, z0 = -1.1f, z1 = 0.6f, rim = 0.45f, wall = 0.22f, water = 0.36f;   /* WATER_LEVEL in viewer.glsl */
@@ -784,6 +784,7 @@ static void add_pool(Scene *s) {
         { { x0, 0, z0 + wall }, { x0 + wall, rim, z1 - wall } },
         { { x1 - wall, 0, z0 + wall }, { x1, rim, z1 - wall } },
         { { -0.6f, 0, -0.4f }, { -0.4f, 1.1f, -0.1f } },   /* a plinth standing in the water; SPOUT in viewer.glsl is its top */
+        { { -0.55f, rim, 0.44f }, { -0.45f, 1.0f, 0.54f } },   /* a post on the near rim, holding the lantern */
     };
     Primitive *basin = &s->primitives[s->primitive_count++];
     basin->first_index = s->index_count;
@@ -803,7 +804,16 @@ static void add_pool(Scene *s) {
     surface->index_count = 6;
     surface->material = s->material_count++;
 
-    for (u32 i = s->primitive_count - 2; i < s->primitive_count; i++)
+    Material *glow = &s->materials[s->material_count];
+    *glow = (Material){ .base_color = -1, .normal = -1, .metallic_roughness = -1, .base_color_factor = { 1, 0.62f, 0.3f, 1 }, .lamp = 1 };
+    Primitive *lantern = &s->primitives[s->primitive_count++];
+    lantern->first_index = s->index_count;
+    const float lantern_low[3] = { -0.58f, 1.0f, 0.41f }, lantern_high[3] = { -0.42f, 1.16f, 0.57f };   /* LAMP in viewer.glsl is its centre */
+    add_box(s, lantern_low, lantern_high);
+    lantern->index_count = 36;
+    lantern->material = s->material_count++;
+
+    for (u32 i = s->primitive_count - 3; i < s->primitive_count; i++)
         for (int axis = 0; axis < 3; axis++) {
             Primitive *p = &s->primitives[i];
             p->bounds_min[axis] = 1e30f, p->bounds_max[axis] = -1e30f;

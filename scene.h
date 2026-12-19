@@ -18,6 +18,7 @@ typedef struct {
     u32 alpha_mask;   /* glTF alphaMode MASK: cut out below alpha_cutoff */
     u32 double_sided;
     u32 water;        /* not from glTF: the viewer's own pool, shaded with moving ripples */
+    u32 lamp;         /* not from glTF: the lantern by the pool, which glows */
 } Material;
 
 typedef struct {

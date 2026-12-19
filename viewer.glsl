@@ -35,6 +35,8 @@ layout(std140, binding = 0) uniform FrameUniforms {
 const float PI = 3.14159265;
 const vec3 SPOUT = vec3(-0.5, 1.1, -0.25);   /* top of the plinth add_pool puts in the water */
 const float WATER_LEVEL = 0.36;
+const vec3 LAMP = vec3(-0.5, 1.08, 0.49);   /* centre of the lantern add_pool puts on the rim */
+const vec3 LAMP_INTENSITY = vec3(1.0, 0.62, 0.3) * 3.0;   /* warm, like a candle or old bulb; irradiance at 1 m */
 const uint SPOUT_DROPLETS = 3000u;   /* instances past these are splash; viewer.c draws SPRAY_DROPLETS */
 const uint SHADOWS = 1u, AMBIENT_OCCLUSION = 2u, INDIRECT = 4u, BLOOM = 8u, ANTI_ALIASING = 16u, FOG = 32u, REFLECTIONS = 64u;
 bool enabled(uint feature) { return (options.x & feature) != 0u; }
@@ -218,6 +220,15 @@ vec3 sample_probes(sampler2D irradiance_atlas, sampler2D distance_atlas, vec3 p,
 
 float luminance(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 
+/* Light from the lantern reaching p: inverse square, faded to nothing by 6 m (Karis 2013).
+   ponytail: casts no shadows; add a cube shadow map if light through walls shows. */
+vec3 lamp_light(vec3 p, out vec3 toward) {
+    vec3 offset = LAMP - p;
+    float d2 = dot(offset, offset), fade = clamp(1.0 - d2 * d2 / 1296.0, 0.0, 1.0);
+    toward = offset * inversesqrt(d2);
+    return LAMP_INTENSITY * fade * fade / max(d2, 0.01);
+}
+
 /* ================================================================ stages */
 
 #ifdef SCENE_VERTEX
@@ -244,6 +255,8 @@ out vec3 world_position;
 out vec2 corner;
 out vec3 facing, across;
 out float thinness;   /* how much of a pixel the drop really covers, once widened to one */
+out float aerated;    /* splash drops carry air: they scatter light and read white */
+const uint CROWN_DROPS = 10u;
 uint scramble(uint x) { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16; return x; }
 float random(uint droplet, uint salt) { return float(scramble(droplet * 4u + salt) & 0xFFFFu) / 65535.0; }
 void main() {
@@ -257,16 +270,24 @@ void main() {
         velocity0 = vec3(cos(angle) * out_speed, up, sin(angle) * out_speed);
         flight = (up + sqrt(up * up + 2.0 * g * (SPOUT.y - WATER_LEVEL))) / g;   /* until it reaches the water */
         radius = 0.003;
-    } else {   /* splash: kicked up in short arcs from the ring where the spray lands */
-        float ring = mix(0.21, 0.42, random(droplet, 1u)), kick = random(droplet, 2u) * 2.0 * PI;
-        float up = mix(0.4, 1.1, random(droplet, 3u)), out_speed = mix(0.1, 0.4, random(droplet, 2u));
-        start = vec3(SPOUT.x + cos(angle) * ring, WATER_LEVEL, SPOUT.z + sin(angle) * ring);
+    } else {   /* splash: each landing throws a crown of drops outward and up, all at once */
+        uint crown = (droplet - SPOUT_DROPLETS) / CROWN_DROPS, member = (droplet - SPOUT_DROPLETS) % CROWN_DROPS;
+        float place = random(crown, 0u) * 2.0 * PI, ring = mix(0.21, 0.42, random(crown, 1u));
+        float kick = (float(member) + random(droplet, 1u) * 0.6) / float(CROWN_DROPS) * 2.0 * PI;
+        float up = mix(0.5, 1.3, random(droplet, 2u)), out_speed = mix(0.25, 0.6, random(droplet, 3u));
+        start = vec3(SPOUT.x + cos(place) * ring, WATER_LEVEL, SPOUT.z + sin(place) * ring);
         velocity0 = vec3(cos(kick) * out_speed, up, sin(kick) * out_speed);
-        flight = 2.0 * up / g;
-        radius = 0.002;
+        flight = 2.0 * 1.3 / g;   /* the crown's highest drop; lower ones wait under the water until it lands */
+        radius = 0.0025;
+        droplet = SPOUT_DROPLETS + crown;   /* the crown's members share their timing */
     }
     float t = mod(camera.w + random(droplet, 3u) * flight, flight);
     vec3 centre = start + velocity0 * t + vec3(0.0, -0.5 * g * t * t, 0.0);
+    if (centre.y < WATER_LEVEL - 0.01) {   /* back under the water: not drawn */
+        gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
+        return;
+    }
+    aerated = uint(gl_InstanceID) < SPOUT_DROPLETS ? 0.0 : 1.0;
     vec3 velocity = velocity0 + vec3(0.0, -g * t, 0.0);
 
     const vec2 CORNERS[6] = vec2[6](vec2(-1, -1), vec2(1, -1), vec2(1, 1), vec2(-1, -1), vec2(1, 1), vec2(-1, 1));
@@ -301,6 +322,7 @@ in vec3 world_position;
 in vec2 corner;
 in vec3 facing, across;
 in float thinness;
+in float aerated;
 out vec4 color;
 void main() {
     float edge = dot(corner, corner);
@@ -322,12 +344,17 @@ void main() {
     float a = 0.08 * 0.08, nl = max(dot(n, sun.xyz), 0.0);
     float glint = ggx_distribution(a * a, max(dot(n, h), 0.0)) * smith_visibility(a, nv, nl) * nl;
     vec3 own = reflected * reflectance + sunlight() * lit * min(glint * 0.02, 20.0);   /* 0.02: water's Fresnel at the glint */
+    vec3 toward_lamp, lamp = lamp_light(world_position, toward_lamp);
+    vec3 lamp_half = normalize(view + toward_lamp);
+    float lamp_nl = max(dot(n, toward_lamp), 0.0);
+    own += lamp * min(ggx_distribution(a * a, max(dot(n, lamp_half), 0.0)) * smith_visibility(a, nv, lamp_nl) * lamp_nl * 0.02, 20.0);
     /* air churned into the water scatters a little light of its own */
     own += 0.02 * (enabled(INDIRECT) ? sample_probes(irradiance_atlas, distance_atlas, world_position, view, view) : vec3(0.1))
-         + 0.004 * sunlight() * lit;
+         + 0.004 * sunlight() * lit + 0.02 * lamp;
+    own *= 1.0 + aerated * 6.0;
     own *= textureLod(fog_map, gl_FragCoord.xy * resolution.zw, 0.0).a;
 
-    float coverage = (1.0 - smoothstep(0.5, 1.0, edge)) * 0.6 * thinness;
+    float coverage = (1.0 - smoothstep(0.5, 1.0, edge)) * mix(0.6, 0.85, aerated) * thinness;
     if (previous_valid == 0) color = vec4(own * coverage, 0.0);   /* nothing to see through yet: add the light alone */
     else color = vec4((behind * (1.0 - reflectance) + own) * coverage, coverage);   /* premultiplied */
 }
@@ -388,15 +415,32 @@ vec3 water_normal(vec2 p, float time) {
     return normalize(vec3(-slope.x, 1.0, -slope.y));
 }
 
+float lattice_noise(vec2 p) {   /* smooth value noise in 0..1 */
+    vec2 cell = floor(p), f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    vec4 corners = fract(sin(vec4(dot(cell, vec2(127.1, 311.7)), dot(cell + vec2(1, 0), vec2(127.1, 311.7)),
+                                  dot(cell + vec2(0, 1), vec2(127.1, 311.7)), dot(cell + vec2(1, 1), vec2(127.1, 311.7)))) * 43758.5453);
+    return mix(mix(corners.x, corners.y, f.x), mix(corners.z, corners.w, f.x), f.y);
+}
+
+float fractal_noise(vec2 p) {   /* three octaves, still in 0..1 */
+    return (lattice_noise(p) * 4.0 + lattice_noise(p * 2.03 + 17.0) * 2.0 + lattice_noise(p * 4.01 + 31.0)) / 7.0;
+}
+
 void main() {
+    if (material.z == -2.0) {   /* the lantern: lighting reads roughness above 1 as glowing */
+        out_albedo_metallic = vec4(base_color_factor.rgb, 0.0);
+        out_normal_roughness = vec4(normalize(world_normal), 2.0);
+        return;
+    }
     if (material.z < 0.0) {   /* water: dark, nearly a mirror; reflections and Fresnel do the rest */
-        /* foam where the spray lands: a churning band, pale and rough */
-        vec2 from_spout = world_position.xz - SPOUT.xz;
-        float r = length(from_spout), around = atan(from_spout.y, from_spout.x), time = camera.w;
-        float churn = sin(r * 70.0 - time * 6.0 + 2.0 * sin(around * 9.0 + time * 1.3))
-                    * sin(around * 23.0 - time * 2.1 + r * 30.0);
-        float foam = smoothstep(0.16, 0.24, r) * (1.0 - smoothstep(0.38, 0.5, r)) * smoothstep(-0.2, 0.6, churn);
-        out_albedo_metallic = vec4(mix(base_color_factor.rgb, vec3(0.5, 0.53, 0.52), foam * 0.7), 0.0);
+        /* foam where the spray lands: ragged patches, thickest at the landing ring, thinning outward */
+        float r = distance(world_position.xz, SPOUT.xz), time = camera.w;
+        float amount = smoothstep(0.14, 0.24, r) * (1.0 - smoothstep(0.3, 0.65, r));
+        float churn = 0.6 * fractal_noise(world_position.xz * 14.0 + vec2(time * 0.4, time * 0.25))
+                    + 0.4 * fractal_noise(world_position.xz * 23.0 - vec2(time * 0.3, -time * 0.5));
+        float foam = smoothstep(1.0 - amount * 0.75, 1.15 - amount * 0.75, churn);
+        out_albedo_metallic = vec4(mix(base_color_factor.rgb, vec3(0.6, 0.62, 0.6), foam * 0.85), 0.0);
         out_normal_roughness = vec4(water_normal(world_position.xz, time), mix(material.y, 0.6, foam));
         return;
     }
@@ -417,10 +461,17 @@ void main() {
     float variance = 0.25 * (dot(n_dx, n_dx) + dot(n_dy, n_dy));
     float alpha = metallic_roughness.y * metallic_roughness.y;
     float filtered = sqrt(sqrt(clamp(alpha * alpha + min(2.0 * variance, 0.18), 0.0, 1.0)));
-    out_albedo_metallic = vec4(base.rgb, metallic_roughness.x);
     /* Leaves are cut out and not metal (the chains are). A waxy leaf's sheen is broad, and the
        lighting lets sunlight through them; the minus sign tells it which pixels are leaves. */
     bool foliage = material.z > 0.0 && metallic_roughness.x < 0.5;
+    /* ponytail: an art fix for Sponza's ivy, whose texture is a dark olive-brown that reads as
+       grey metal once its sheen outshines it. Dull, dark leaves are recoloured a living green
+       from their own brightness; green leaves and bright flowers are left alone. */
+    float brightness = dot(base.rgb, vec3(0.2126, 0.7152, 0.0722));
+    float dull = (1.0 - smoothstep(0.0, 0.2, (base.g - max(base.r, base.b)) / max(base.g, 1e-4)))
+               * (1.0 - smoothstep(0.08, 0.15, brightness));
+    if (foliage) base.rgb = mix(base.rgb, brightness * vec3(0.55, 1.35, 0.35) * 3.0, dull);
+    out_albedo_metallic = vec4(base.rgb, metallic_roughness.x);
     out_normal_roughness = foliage ? vec4(n, -max(filtered, 0.55)) : vec4(n, max(filtered, 0.04));
 }
 #endif
@@ -624,6 +675,12 @@ vec4 screen_reflection(vec3 p, vec3 r, float roughness) {
     return vec4(0.0);
 }
 
+vec3 reflected_light(vec3 n, vec3 view, vec3 l, vec3 diffuse_color, vec3 f0, float a) {   /* per unit irradiance */
+    vec3 h = normalize(view + l);
+    float nl = max(dot(n, l), 0.0), nv = max(dot(n, view), 1e-4), nh = max(dot(n, h), 0.0), vh = max(dot(view, h), 0.0);
+    return (diffuse_color / PI + ggx_distribution(a * a, nh) * smith_visibility(a, nv, nl) * fresnel(f0, vh)) * nl;
+}
+
 vec3 multi_bounce(float visibility, vec3 albedo) {   /* light bounced inside creases makes them less dark */
     vec3 a = 2.0404 * albedo - 0.3324, b = -4.7951 * albedo + 0.6417, c = 2.7552 * albedo + 0.6903;
     return max(vec3(visibility), ((visibility * a + b) * visibility + c) * visibility);
@@ -642,16 +699,21 @@ void main() {
     }
     vec4 albedo_metallic = texelFetch(albedo_metallic_map, pixel, 0);
     vec4 normal_roughness = texelFetch(normal_roughness_map, pixel, 0);
+    if (normal_roughness.a > 1.5) {   /* the lantern's glass: its own light */
+        color = through_fog(albedo_metallic.rgb * 15.0);
+        return;
+    }
     vec3 albedo = albedo_metallic.rgb, n = normalize(normal_roughness.xyz);
     float metallic = albedo_metallic.a, roughness = abs(normal_roughness.a);
     bool foliage = normal_roughness.a < 0.0;
     vec3 diffuse_color = albedo * (1.0 - metallic), f0 = mix(vec3(0.04), albedo, metallic);
     float nv = max(dot(n, view), 1e-4), a = roughness * roughness;
 
-    vec3 l = sun.xyz, h = normalize(view + l);
-    float nl = max(dot(n, l), 0.0), nh = max(dot(n, h), 0.0), vh = max(dot(view, h), 0.0);
-    vec3 specular = ggx_distribution(a * a, nh) * smith_visibility(a, nv, nl) * fresnel(f0, vh);
-    vec3 direct = (diffuse_color / PI + specular) * sun_light * nl * (nl > 0.0 ? sun_shadow(p, n) : 0.0);
+    vec3 l = sun.xyz;
+    float nl = max(dot(n, l), 0.0);
+    vec3 direct = reflected_light(n, view, l, diffuse_color, f0, a) * sun_light * (nl > 0.0 ? sun_shadow(p, n) : 0.0);
+    vec3 toward_lamp, lamp = lamp_light(p, toward_lamp);
+    direct += reflected_light(n, view, toward_lamp, diffuse_color, f0, a) * lamp;
 
     /* Irradiance is kept divided by pi (the cosine-weighted mean of incoming light), so albedo multiplies it directly. */
     float visibility = texelFetch(occlusion_map, pixel, 0).r;
@@ -680,6 +742,7 @@ void main() {
         vec3 transmittance = diffuse_color * 0.8;
         float through = max(-dot(n, l), 0.0);
         if (through > 0.0) direct += transmittance / PI * sun_light * through * sun_shadow(p, -n);
+        direct += transmittance / PI * lamp * max(-dot(n, toward_lamp), 0.0);
         vec3 behind = enabled(INDIRECT) ? sample_probes(irradiance_atlas, distance_atlas, p, -n, view)
                                         : textureLod(sky_specular, -n, SPECULAR_LEVELS - 1.0).rgb;
         ambient += transmittance * behind * visibility;
@@ -784,6 +847,8 @@ void main() {
             vec3 p = origin + direction * distance, albedo = material_colors[material & 0x7FFFFFFFu].rgb;
             vec4 s = shadow_matrix * vec4(p + n * 0.05, 1.0);
             vec3 light = sunlight() * max(dot(n, sun.xyz), 0.0) * texture(shadow_map, vec3(s.xy, s.z - 0.0003)) / PI;
+            vec3 toward_lamp, lamp = lamp_light(p, toward_lamp);
+            light += lamp * max(dot(n, toward_lamp), 0.0) / PI;
             if (first_update == 0) light += sample_probes(irradiance_atlas, distance_atlas, p, n, -direction);   /* earlier bounces */
             result = vec4(albedo * light, distance);
         }
