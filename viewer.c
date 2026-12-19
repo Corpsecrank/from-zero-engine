@@ -19,7 +19,11 @@ __asm__(".section .rodata\n.global viewer_glsl\n.hidden viewer_glsl\nviewer_glsl
 #define PROBE_TILES_PER_ROW 128
 #define NEAR 0.05f
 #define FAR 200.0f
-#define SPRAY_DROPLETS 6000     /* the first 3000 leave the spout (SPOUT_DROPLETS in viewer.glsl), the rest splash */
+#define SPOUT_DROPLETS 3000     /* matches viewer.glsl */
+#define SPRAY_DROPLETS 6000     /* the first SPOUT_DROPLETS leave the spout, the rest splash */
+#define WAVE_WIDTH 512          /* the pool's wave grid; matches WAVE_CELLS in viewer.glsl */
+#define WAVE_HEIGHT 163
+#define WAVE_STEP (1.0f / 240.0f)
 
 enum { SHADOWS = 1, AMBIENT_OCCLUSION = 2, INDIRECT = 4, BLOOM = 8, ANTI_ALIASING = 16, FOG = 32, REFLECTIONS = 64 };
 
@@ -37,7 +41,8 @@ static struct {
     u32 vertex_array, vertex_buffer, index_buffer, uniform_buffer, exposure_buffer, readback[2];
     u32 *image_textures, white_texture, flat_normal_texture;
     u32 fog_program, fog, fog_target;
-    u32 spray_program;
+    u32 spray_program, wave_program, impact_program, wave[2], wave_target[2], wave_current;
+    float wave_time;
     u32 shadow_program, gbuffer_program, sky_program, specular_program, occlusion_program, lighting_program;
     u32 anti_aliasing_program, bloom_down_program, bloom_up_program, exposure_program, final_program;
     u32 material_color_program, probe_trace_program, probe_irradiance_program, probe_distance_program;
@@ -290,6 +295,12 @@ static void create_targets(void) {
     v.lit_target = target(1, &v.lit, 0);
     v.spray_target = target(1, &v.lit, v.depth);
     for (int i = 0; i < 2; i++) {
+        v.wave[i] = texture(GL_TEXTURE_2D, GL_RGBA32F, WAVE_WIDTH, WAVE_HEIGHT, 1, GL_LINEAR);
+        v.wave_target[i] = target(1, &v.wave[i], 0);
+        gl.ClearColor(0, 0, 0, 0);
+        gl.Clear(GL_COLOR_BUFFER_BIT);   /* still water */
+    }
+    for (int i = 0; i < 2; i++) {
         v.history[i] = texture(GL_TEXTURE_2D, GL_RGBA16F, w, h, 1, GL_LINEAR);
         v.history_target[i] = target(1, &v.history[i], 0);
     }
@@ -401,6 +412,8 @@ static void create_programs(void) {
     v.shadow_program = program("SCENE_VERTEX", "SHADOW_FRAGMENT");
     v.gbuffer_program = program("SCENE_VERTEX", "GBUFFER_FRAGMENT");
     v.spray_program = program("SPRAY_VERTEX", "SPRAY_FRAGMENT");
+    v.wave_program = program("WAVE_COMPUTE", 0);
+    v.impact_program = program("IMPACT_VERTEX", "IMPACT_FRAGMENT");
     v.sky_program = program("FULLSCREEN_VERTEX", "SKY_FRAGMENT");
     v.specular_program = program("FULLSCREEN_VERTEX", "SPECULAR_FILTER_FRAGMENT");
     v.occlusion_program = program("FULLSCREEN_VERTEX", "AMBIENT_OCCLUSION_FRAGMENT");
@@ -507,6 +520,29 @@ static void update_probes(void) {
     v.probes_fresh = 0;
 }
 
+/* Steps the pool's waves at a fixed rate, which the wave equation needs to stay stable. */
+static void simulate_water(float seconds) {
+    if (seconds < v.wave_time || seconds - v.wave_time > 0.25f) v.wave_time = seconds;   /* the clock restarted, or a long stall */
+    gl.Enable(GL_PROGRAM_POINT_SIZE);
+    gl.BlendFunc(GL_ONE, GL_ONE);
+    for (; v.wave_time + WAVE_STEP <= seconds; v.wave_time += WAVE_STEP) {
+        u32 next = v.wave_current ^ 1;
+        gl.UseProgram(v.wave_program);
+        bind(0, GL_TEXTURE_2D, v.wave[v.wave_current]);
+        gl.BindImageTexture(0, v.wave[next], 0, 0, 0, GL_WRITE_ONLY, GL_RGBA32F);
+        gl.DispatchCompute((WAVE_WIDTH + 7) / 8, (WAVE_HEIGHT + 7) / 8, 1);
+        gl.MemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
+        gl.UseProgram(v.impact_program);   /* then the drops that landed meanwhile */
+        gl.Uniform1f(0, v.wave_time + WAVE_STEP);
+        gl.BindFramebuffer(GL_FRAMEBUFFER, v.wave_target[next]);
+        gl.Viewport(0, 0, WAVE_WIDTH, WAVE_HEIGHT);
+        gl.Enable(GL_BLEND);
+        gl.DrawArrays(GL_POINTS, 0, SPOUT_DROPLETS);
+        gl.Disable(GL_BLEND);
+        v.wave_current = next;
+    }
+}
+
 /* The fountain's drops, see-through, blended over the lit image and hidden behind what is nearer. */
 static void draw_spray(u32 current) {
     gl.BindFramebuffer(GL_FRAMEBUFFER, v.spray_target);
@@ -542,6 +578,7 @@ static void render_frame(float seconds) {
     gl.BufferSubData(GL_UNIFORM_BUFFER, 0, sizeof v.uniforms, &v.uniforms);
     if (v.sun_changed) render_sun_dependent();
     if (v.features & INDIRECT) update_probes();
+    simulate_water(seconds);
 
     gl.BindFramebuffer(GL_FRAMEBUFFER, v.gbuffer_target);
     gl.Viewport(0, 0, (i32)v.width, (i32)v.height);
@@ -551,6 +588,7 @@ static void render_frame(float seconds) {
     gl.Clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     gl.UseProgram(v.gbuffer_program);
     gl.UniformMatrix4fv(0, 1, 0, v.uniforms.view_projection);
+    bind(3, GL_TEXTURE_2D, v.wave[v.wave_current]);
     draw_scene(0);
     gl.Disable(GL_DEPTH_TEST);
 

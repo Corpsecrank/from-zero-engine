@@ -37,7 +37,23 @@ const vec3 SPOUT = vec3(-0.5, 1.1, -0.25);   /* top of the plinth add_pool puts 
 const float WATER_LEVEL = 0.36;
 const vec3 LAMP = vec3(-0.5, 1.08, 0.49);   /* centre of the lantern add_pool puts on the rim */
 const vec3 LAMP_INTENSITY = vec3(1.0, 0.62, 0.3) * 3.0;   /* warm, like a candle or old bulb; irradiance at 1 m */
-const uint SPOUT_DROPLETS = 3000u;   /* instances past these are splash; viewer.c draws SPRAY_DROPLETS */
+const uint SPOUT_DROPLETS = 3000u;   /* instances past these are splash; SPOUT_DROPLETS in viewer.c */
+const vec2 WAVE_ORIGIN = vec2(-2.48, -0.88), WAVE_SIZE = vec2(3.96, 1.26);   /* the pool's inside, as add_pool builds it */
+const ivec2 WAVE_CELLS = ivec2(512, 163);   /* WAVE_WIDTH, WAVE_HEIGHT in viewer.c: about 7.7 mm a cell */
+const float WAVE_STEP = 1.0 / 240.0;        /* WAVE_STEP in viewer.c */
+const float GRAVITY = 9.81;
+
+uint scramble(uint x) { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16; return x; }
+float random(uint droplet, uint salt) { return float(scramble(droplet * 4u + salt) & 0xFFFFu) / 65535.0; }
+
+/* A spout drop's throw, the same every time round: up and out from the spout until it meets the water. */
+void spout_throw(uint droplet, out vec3 velocity0, out float flight) {
+    float angle = random(droplet, 0u) * 2.0 * PI;
+    float up = mix(2.1, 2.7, random(droplet, 1u)), out_speed = mix(0.3, 0.6, random(droplet, 2u));
+    velocity0 = vec3(cos(angle) * out_speed, up, sin(angle) * out_speed);
+    flight = (up + sqrt(up * up + 2.0 * GRAVITY * (SPOUT.y - WATER_LEVEL))) / GRAVITY;
+}
+float since_launch(uint droplet, float flight, float time) { return mod(time + random(droplet, 3u) * flight, flight); }
 const uint SHADOWS = 1u, AMBIENT_OCCLUSION = 2u, INDIRECT = 4u, BLOOM = 8u, ANTI_ALIASING = 16u, FOG = 32u, REFLECTIONS = 64u;
 bool enabled(uint feature) { return (options.x & feature) != 0u; }
 
@@ -257,18 +273,14 @@ out vec3 facing, across;
 out float thinness;   /* how much of a pixel the drop really covers, once widened to one */
 out float aerated;    /* splash drops carry air: they scatter light and read white */
 const uint CROWN_DROPS = 10u;
-uint scramble(uint x) { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16; return x; }
-float random(uint droplet, uint salt) { return float(scramble(droplet * 4u + salt) & 0xFFFFu) / 65535.0; }
 void main() {
     uint droplet = uint(gl_InstanceID);
-    float angle = random(droplet, 0u) * 2.0 * PI, g = 9.81;
+    float angle = random(droplet, 0u) * 2.0 * PI, g = GRAVITY;
     vec3 start, velocity0;
     float flight, radius;
     if (droplet < SPOUT_DROPLETS) {
-        float up = mix(2.1, 2.7, random(droplet, 1u)), out_speed = mix(0.3, 0.6, random(droplet, 2u));
         start = SPOUT;
-        velocity0 = vec3(cos(angle) * out_speed, up, sin(angle) * out_speed);
-        flight = (up + sqrt(up * up + 2.0 * g * (SPOUT.y - WATER_LEVEL))) / g;   /* until it reaches the water */
+        spout_throw(droplet, velocity0, flight);
         radius = 0.003;
     } else {   /* splash: each landing throws a crown of drops outward and up, all at once */
         uint crown = (droplet - SPOUT_DROPLETS) / CROWN_DROPS, member = (droplet - SPOUT_DROPLETS) % CROWN_DROPS;
@@ -281,7 +293,7 @@ void main() {
         radius = 0.0025;
         droplet = SPOUT_DROPLETS + crown;   /* the crown's members share their timing */
     }
-    float t = mod(camera.w + random(droplet, 3u) * flight, flight);
+    float t = since_launch(droplet, flight, camera.w);
     vec3 centre = start + velocity0 * t + vec3(0.0, -0.5 * g * t * t, 0.0);
     if (centre.y < WATER_LEVEL - 0.01) {   /* back under the water: not drawn */
         gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
@@ -386,6 +398,15 @@ void main() {
 #ifdef GBUFFER_FRAGMENT
 layout(binding = 1) uniform sampler2D normal_map;
 layout(binding = 2) uniform sampler2D metallic_roughness_map;
+layout(binding = 3) uniform sampler2D wave_state;   /* the pool's simulated surface: height, last height, foam */
+
+/* Where the normal turns faster than a pixel can show, widen the highlight so it does not
+   sparkle (Tokuyoshi and Kaplanyan, "Improved Geometric Specular Antialiasing", 2019). */
+float antialiased_roughness(vec3 n, float roughness) {
+    vec3 n_dx = dFdx(n), n_dy = dFdy(n);
+    float variance = 0.25 * (dot(n_dx, n_dx) + dot(n_dy, n_dy)), alpha = roughness * roughness;
+    return sqrt(sqrt(clamp(alpha * alpha + min(2.0 * variance, 0.18), 0.0, 1.0)));
+}
 layout(location = 0) out vec4 out_albedo_metallic;
 layout(location = 1) out vec4 out_normal_roughness;
 
@@ -408,10 +429,10 @@ vec3 water_normal(vec2 p, float time) {
         float k = WAVES[i].z, amplitude = 0.012 / k;
         slope += direction * k * amplitude * cos(dot(direction, p) * k - time * WAVES[i].w);
     }
-    /* rings spreading from where the spray lands around the plinth */
-    vec2 from_spout = p - SPOUT.xz;
-    float r = length(from_spout), envelope = smoothstep(0.12, 0.3, r) * exp(-max(r - 0.3, 0.0) * 2.5);
-    slope += from_spout / max(r, 1e-4) * envelope * 0.12 * cos(r * 45.0 - time * 7.0);
+    /* waves from the drops, simulated */
+    vec2 at = (p - WAVE_ORIGIN) / WAVE_SIZE, texel = 1.0 / vec2(WAVE_CELLS), cell = WAVE_SIZE * texel;
+    slope += vec2(texture(wave_state, at + vec2(texel.x, 0.0)).r - texture(wave_state, at - vec2(texel.x, 0.0)).r,
+                  texture(wave_state, at + vec2(0.0, texel.y)).r - texture(wave_state, at - vec2(0.0, texel.y)).r) / (2.0 * cell);
     return normalize(vec3(-slope.x, 1.0, -slope.y));
 }
 
@@ -434,14 +455,16 @@ void main() {
         return;
     }
     if (material.z < 0.0) {   /* water: dark, nearly a mirror; reflections and Fresnel do the rest */
-        /* foam where the spray lands: ragged patches, thickest at the landing ring, thinning outward */
-        float r = distance(world_position.xz, SPOUT.xz), time = camera.w;
-        float amount = smoothstep(0.14, 0.24, r) * (1.0 - smoothstep(0.3, 0.65, r));
+        /* Air the drops drive into the water: bubbles below whiten it, and where there is
+           plenty it breaks the surface as ragged foam (Thürey et al. 2007). */
+        float time = camera.w, air = texture(wave_state, (world_position.xz - WAVE_ORIGIN) / WAVE_SIZE).b;
         float churn = 0.6 * fractal_noise(world_position.xz * 14.0 + vec2(time * 0.4, time * 0.25))
                     + 0.4 * fractal_noise(world_position.xz * 23.0 - vec2(time * 0.3, -time * 0.5));
-        float foam = smoothstep(1.0 - amount * 0.75, 1.15 - amount * 0.75, churn);
-        out_albedo_metallic = vec4(mix(base_color_factor.rgb, vec3(0.6, 0.62, 0.6), foam * 0.85), 0.0);
-        out_normal_roughness = vec4(water_normal(world_position.xz, time), mix(material.y, 0.6, foam));
+        float amount = clamp(air * 0.5, 0.0, 0.8), foam = smoothstep(1.0 - amount, 1.15 - amount, churn);
+        vec3 water = mix(base_color_factor.rgb, vec3(0.2, 0.25, 0.25), 1.0 - exp(-air * 0.8));
+        vec3 n = water_normal(world_position.xz, time);
+        out_albedo_metallic = vec4(mix(water, vec3(0.6, 0.62, 0.6), foam * 0.85), 0.0);
+        out_normal_roughness = vec4(n, antialiased_roughness(n, mix(material.y, 0.6, foam)));
         return;
     }
     vec3 n = normalize(world_normal);
@@ -455,12 +478,7 @@ void main() {
     vec3 tangent_normal = texture(normal_map, uv).xyz * 2.0 - 1.0;
     n = normalize(frame * tangent_normal);
     vec2 metallic_roughness = texture(metallic_roughness_map, uv).bg * material.xy;
-    /* Where the normal turns faster than a pixel can show, widen the highlight so it does not
-       sparkle (Tokuyoshi and Kaplanyan, "Improved Geometric Specular Antialiasing", 2019). */
-    vec3 n_dx = dFdx(n), n_dy = dFdy(n);
-    float variance = 0.25 * (dot(n_dx, n_dx) + dot(n_dy, n_dy));
-    float alpha = metallic_roughness.y * metallic_roughness.y;
-    float filtered = sqrt(sqrt(clamp(alpha * alpha + min(2.0 * variance, 0.18), 0.0, 1.0)));
+    float filtered = antialiased_roughness(n, metallic_roughness.y);
     /* Leaves are cut out and not metal (the chains are). A waxy leaf's sheen is broad, and the
        lighting lets sunlight through them; the minus sign tells it which pixels are leaves. */
     bool foliage = material.z > 0.0 && metallic_roughness.x < 0.5;
@@ -1100,5 +1118,57 @@ void main() {
     c = srgb_encode(aces(c));
     c += (pixel_noise(gl_FragCoord.xy) - 0.5) / 255.0;   /* dither away banding in smooth gradients */
     color = vec4(c, 1.0);
+}
+#endif
+
+#ifdef WAVE_COMPUTE
+/* One step of the damped wave equation over the pool, and the air carried on it
+   (Tessendorf, iWave; Chentanez and Müller 2010). r: height, g: last step's height, b: air. */
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D previous_state;
+layout(rgba32f, binding = 0) uniform writeonly image2D next_state;
+const float WAVE_SPEED = 0.4;   /* m/s: ring waves from drops spread at about this */
+void main() {
+    ivec2 cell = ivec2(gl_GlobalInvocationID.xy), last = WAVE_CELLS - 1;
+    if (any(greaterThan(cell, last))) return;
+    vec2 cell_size = WAVE_SIZE / vec2(WAVE_CELLS), p = WAVE_ORIGIN + (vec2(cell) + 0.5) * cell_size;
+    vec4 here = texelFetch(previous_state, cell, 0);
+    /* neighbours past the edge read the edge itself: the pool's walls reflect the waves */
+    float around = texelFetch(previous_state, min(cell + ivec2(1, 0), last), 0).r + texelFetch(previous_state, max(cell - ivec2(1, 0), 0), 0).r
+                 + texelFetch(previous_state, min(cell + ivec2(0, 1), last), 0).r + texelFetch(previous_state, max(cell - ivec2(0, 1), 0), 0).r;
+    float courant = WAVE_SPEED * WAVE_STEP / cell_size.x;
+    float height = here.r + (here.r - here.g) * 0.996 + courant * courant * (around - 4.0 * here.r);
+    /* air drifts outward from the fountain with the water it pushes, and rises out over a couple of seconds */
+    vec2 from_spout = p - SPOUT.xz;
+    float r = length(from_spout);
+    vec2 drift = from_spout / max(r, 1e-3) * 0.06 * exp(-r / 0.5);
+    float air = texture(previous_state, (p - drift * WAVE_STEP - WAVE_ORIGIN) / WAVE_SIZE).b * exp(-WAVE_STEP / 2.0);
+    if (all(greaterThan(p, vec2(-0.6, -0.4))) && all(lessThan(p, vec2(-0.4, -0.1)))) height = 0.0, air = 0.0;   /* the plinth */
+    imageStore(next_state, cell, vec4(height, here.r, air, 0.0));
+}
+#endif
+
+#ifdef IMPACT_VERTEX
+/* Each spout drop that met the water during this step pushes a crater into the wave grid. */
+layout(location = 0) uniform float step_end;
+void main() {
+    uint droplet = uint(gl_VertexID);
+    vec3 velocity0;
+    float flight;
+    spout_throw(droplet, velocity0, flight);
+    bool landed = since_launch(droplet, flight, step_end) < WAVE_STEP;   /* relaunched as it lands */
+    vec2 landing = SPOUT.xz + velocity0.xz * flight;
+    gl_PointSize = 5.0;
+    gl_Position = landed ? vec4((landing - WAVE_ORIGIN) / WAVE_SIZE * 2.0 - 1.0, 0.0, 1.0) : vec4(2.0, 2.0, 2.0, 1.0);
+}
+#endif
+
+#ifdef IMPACT_FRAGMENT
+out vec4 push;
+const float CRATER_DEPTH = 0.001;   /* metres at the centre, spread over a few cells */
+void main() {
+    vec2 d = gl_PointCoord * 2.0 - 1.0;
+    float w = exp(-3.0 * dot(d, d));
+    push = vec4(-CRATER_DEPTH * w, 0.0, 0.3 * w, 0.0);   /* a crater, and air driven into the water */
 }
 #endif
