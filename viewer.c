@@ -720,6 +720,20 @@ int viewer_main(const char *scene_path, int screenshot, int validate) {
             append_text(append_number(append_text(path, "Scene View "), i + 1), ".png");
             save_view(path);
         }
+        /* The first view again with effects taken away, to show what each one adds. */
+        static const struct { u32 features; const char *path; } WITHOUT[] = {
+            { SHADOWS | AMBIENT_OCCLUSION | BLOOM | ANTI_ALIASING, "Scene View 1 Without Bounce Light Or Fog.png" },
+            { SHADOWS, "Scene View 1 Plain Sunlight Only.png" },
+        };
+        for (u32 i = 0; i < 2; i++) {
+            v.features = WITHOUT[i].features;
+            place_camera(&VIEWPOINTS[0]);
+            for (u32 frame = 0; frame < 60; frame++) {
+                v.exposure_adaptation = frame == 0 ? 1.0f : 0.1f;
+                render_frame((float)frame / 30.0f);
+            }
+            save_view(WITHOUT[i].path);
+        }
     } else {
         window_open("Scratch Engine - Scene Viewer", v.width, v.height);
         print("WASD move, Q/E down/up, Shift faster, drag to look, arrow keys move the sun,\n"

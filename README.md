@@ -22,6 +22,41 @@ then on each GPU backend with its validation layer on, and writes
 A backend passes with zero validation messages and 99% of pixels within 2 colour
 levels of the reference.
 
+## Scene viewer: Unreal 4-class rendering (OpenGL)
+
+    ./build.sh gpu
+    ./scratch-engine-gpu --scene materials/Sponza/Sponza.gltf               # live, 1600x900
+    ./scratch-engine-gpu --scene materials/Sponza/Sponza.gltf --screenshot  # six 1080p views and comparisons
+
+The test scene is the Khronos glTF Sample Assets version of Crytek Sponza
+(CC-BY), downloaded into `materials/` and not committed. Everything that reads
+it is written here: JSON, glTF, PNG (with its own inflate) and baseline JPEG.
+
+WASD move, Q/E down/up, Shift faster, drag to look, arrow keys move the sun,
+1-6 switch shadows, ambient occlusion, bounce light, bloom, anti-aliasing and
+fog to see what each adds, F12 screenshot.
+
+Each frame, all built from published work (cited in `viewer.glsl`):
+
+| Effect | Method |
+|---|---|
+| Materials | metal/roughness PBR, GGX, Smith, Schlick (Karis, "Real Shading in Unreal Engine 4", 2013) |
+| Normal maps | tangent frames from screen derivatives (Schüler 2013) |
+| Sun shadows | 4096 shadow map, filtered, re-drawn only when the sun moves |
+| Sky | physically based atmosphere, Rayleigh, Mie and ozone (Nishita 1993, Bruneton 2008, Hillaire 2020) |
+| Reflections | pre-filtered sky with the split-sum approximation, dimmed by the bounce light as Unreal does |
+| Bounce light | 2,940 light probes updated by rays traced on the GPU through our own BVH (Majercik et al., DDGI, 2019) |
+| Ambient occlusion | Scalable Ambient Obscurance (McGuire 2012) with multi-bounce (Jimenez 2016) |
+| Volumetric fog | ray-marched through the shadow map, height falloff (Hillaire 2015) |
+| Anti-aliasing | temporal, jittered, variance clipping, sample reconstruction (Karis 2014) |
+| Bloom | 13-tap down, tent up (Jimenez 2014) |
+| Exposure, tone | metered auto exposure; ACES filmic (Hill's fit) |
+
+About 10 ms a frame at 1080p on an RX 580, zero OpenGL debug messages.
+Not done yet: the scene viewer runs on OpenGL only; Vulkan, DX12 and Metal
+need a shader compiler of our own first. No screen-space reflections, no local
+lights, no skinned or moving meshes.
+
 ## Proof it uses no libraries
 
     nm scratch-engine | grep ' U '                 # nothing at all
@@ -49,6 +84,9 @@ levels of the reference.
 - `d3d12.c` D3D12 through COM vtables, DXBC shaders assembled token by token,
   container checksum (MD5 variant) by hand
 - `metal.c` Metal through `objc_msgSend` in plain C, MSL compiled by the driver
+- `gl.h` OpenGL declarations shared by `opengl.c` and the scene viewer
+- `loaders.c` JSON, glTF, PNG and JPEG readers; `bvh.c` the ray-tracing BVH builder
+- `viewer.c`, `viewer.glsl` the scene viewer and all its shaders
 
 GPU backends render off-screen and read the frame back, so every backend
 presents through the same hand-written window code.
