@@ -25,6 +25,8 @@ __asm__(".section .rodata\n.global viewer_glsl\n.hidden viewer_glsl\nviewer_glsl
 #define SPOUT_DROPLETS 3000     /* matches viewer.glsl */
 #define SPRAY_DROPLETS 6000     /* the first SPOUT_DROPLETS leave the spout, the rest splash */
 #define FOAM_BUBBLES 4000       /* matches viewer.glsl */
+#define RENDER_SCALE 0.75f   /* of the display's width and height: the anti-aliasing rebuilds the rest over frames */
+#define MIP_BIAS -0.415f      /* log2(RENDER_SCALE) */
 #define MAX_BALLS 32
 #define PHYSICS_STEP (1.0f / 240.0f)
 #define BALL_VERTICES (24 * 16 * 6)   /* BALL_SLICES * BALL_STACKS quads in viewer.glsl */
@@ -56,6 +58,7 @@ static const struct { float position[3], color[3]; int fire; } LIGHTS[] = {
 static struct {
     Scene scene;
     u32 width, height, frame_number, features;
+    u32 render_width, render_height;   /* everything before the anti-aliasing, which upscales to width by height */
     u32 vertex_array, vertex_buffer, index_buffer, uniform_buffer, exposure_buffer, readback[2];
     u32 *image_textures, white_texture, flat_normal_texture;
     u32 fog_program, fog, fog_target;
@@ -176,8 +179,8 @@ static void update_camera_matrices(void) {
         u32 sample = v.frame_number % 16 + 1;
         v.jitter[0] = halton(sample, 2) - 0.5f;
         v.jitter[1] = halton(sample, 3) - 0.5f;
-        projection[8] = v.jitter[0] * 2.0f / (float)v.width;
-        projection[9] = v.jitter[1] * 2.0f / (float)v.height;
+        projection[8] = v.jitter[0] * 2.0f / (float)v.render_width;
+        projection[9] = v.jitter[1] * 2.0f / (float)v.render_height;
     }
     multiply(v.uniforms.view_projection, projection, view);
     invert(v.uniforms.inverse_view_projection, v.uniforms.view_projection);
@@ -286,6 +289,7 @@ static void upload_scene(void) {
         gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
         gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
         gl.TexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY, 16.0f);
+        gl.TexParameterf(GL_TEXTURE_2D, GL_TEXTURE_LOD_BIAS, MIP_BIAS);   /* the detail of the display's resolution, not the render's */
         v.image_textures[i] = t;
         release_memory(image->pixels, (u64)image->width * image->height * 4);
     }
@@ -294,7 +298,7 @@ static void upload_scene(void) {
 }
 
 static void create_targets(void) {
-    u32 w = v.width, h = v.height;
+    u32 w = v.render_width, h = v.render_height;
     v.shadow_map = texture(GL_TEXTURE_2D, GL_DEPTH_COMPONENT32F, SHADOW_SIZE, SHADOW_SIZE, 1, GL_LINEAR);
     gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
     gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
@@ -342,9 +346,10 @@ static void create_targets(void) {
         gl.Clear(GL_COLOR_BUFFER_BIT);   /* still water */
     }
     for (int i = 0; i < 2; i++) {
-        v.history[i] = texture(GL_TEXTURE_2D, GL_RGBA16F, w, h, 1, GL_LINEAR);
+        v.history[i] = texture(GL_TEXTURE_2D, GL_RGBA16F, v.width, v.height, 1, GL_LINEAR);
         v.history_target[i] = target(1, &v.history[i], 0);
     }
+    w = v.width, h = v.height;   /* the rest at the display's size */
     v.lens = texture(GL_TEXTURE_2D, GL_RGBA16F, w, h, 1, GL_LINEAR);   /* the anti-aliased image through the lens: blurred where out of focus or moving */
     v.lens_target = target(1, &v.lens, 0);
     for (int i = 0; i < BLOOM_LEVELS; i++) {
@@ -743,10 +748,10 @@ static void draw_spray(u32 current) {
 static void render_frame(float seconds) {
     update_camera_matrices();
     v.uniforms.camera[3] = seconds;
-    v.uniforms.resolution[0] = (float)v.width;
-    v.uniforms.resolution[1] = (float)v.height;
-    v.uniforms.resolution[2] = 1.0f / (float)v.width;
-    v.uniforms.resolution[3] = 1.0f / (float)v.height;
+    v.uniforms.resolution[0] = (float)v.render_width;
+    v.uniforms.resolution[1] = (float)v.render_height;
+    v.uniforms.resolution[2] = 1.0f / (float)v.render_width;
+    v.uniforms.resolution[3] = 1.0f / (float)v.render_height;
     v.uniforms.options[0] = v.features;
     v.uniforms.options[1] = v.frame_number;
     v.uniforms.options[2] = LIGHT_COUNT;
@@ -769,7 +774,7 @@ static void render_frame(float seconds) {
     simulate_water(seconds);
 
     gl.BindFramebuffer(GL_FRAMEBUFFER, v.gbuffer_target);
-    gl.Viewport(0, 0, (i32)v.width, (i32)v.height);
+    gl.Viewport(0, 0, (i32)v.render_width, (i32)v.render_height);
     gl.Enable(GL_DEPTH_TEST);
     gl.DepthFunc(GL_LESS);
     gl.ClearColor(0, 0, 0, 0);
@@ -788,7 +793,7 @@ static void render_frame(float seconds) {
     gl.UseProgram(v.occlusion_program);
     bind(0, GL_TEXTURE_2D, v.depth);
     bind(1, GL_TEXTURE_2D, v.normal);
-    fullscreen(v.occlusion_target, v.width, v.height);
+    fullscreen(v.occlusion_target, v.render_width, v.render_height);
 
     gl.UseProgram(v.fog_program);
     bind(0, GL_TEXTURE_2D, v.depth);
@@ -796,7 +801,7 @@ static void render_frame(float seconds) {
     bind(2, GL_TEXTURE_2D, v.irradiance_atlas);
     bind(3, GL_TEXTURE_2D, v.distance_atlas);
     bind(4, GL_TEXTURE_CUBE_MAP_ARRAY, v.light_shadows);
-    fullscreen(v.fog_target, v.width / 2, v.height / 2);
+    fullscreen(v.fog_target, v.render_width / 2, v.render_height / 2);
 
     gl.UseProgram(v.reflection_program);
     bind(0, GL_TEXTURE_2D, v.shadow_map);
@@ -807,7 +812,7 @@ static void render_frame(float seconds) {
     bind(5, GL_TEXTURE_2D, v.depth);
     bind(6, GL_TEXTURE_2D, v.normal);
     gl.BindImageTexture(0, v.reflections, 0, 0, 0, GL_WRITE_ONLY, GL_RGBA16F);
-    gl.DispatchCompute((v.width / 4 + 7) / 8, (v.height / 4 + 7) / 8, 1);
+    gl.DispatchCompute((v.render_width / 4 + 7) / 8, (v.render_height / 4 + 7) / 8, 1);
     gl.MemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
 
     gl.UseProgram(v.lighting_program);
@@ -827,13 +832,14 @@ static void render_frame(float seconds) {
     bind(11, GL_TEXTURE_CUBE_MAP_ARRAY, v.light_shadows);
     bind(12, GL_TEXTURE_2D, v.reflections);
     gl.Uniform1i(0, v.history_valid);
-    fullscreen(v.lit_target, v.width, v.height);
+    fullscreen(v.lit_target, v.render_width, v.render_height);
     gl.BindSampler(9, 0);
     draw_spray(current);
 
     gl.UseProgram(v.anti_aliasing_program);
     gl.Uniform1i(0, v.history_valid);
     gl.Uniform3f(1, v.jitter[0], v.jitter[1], 0);   /* geometry moved by minus this, so each sample shows the scene this far over */
+    gl.Uniform4f(2, (float)v.width, (float)v.height, 1.0f / (float)v.width, 1.0f / (float)v.height);
     bind(0, GL_TEXTURE_2D, v.lit);
     bind(1, GL_TEXTURE_2D, v.history[current ^ 1]);
     bind(2, GL_TEXTURE_2D, v.depth);
@@ -842,6 +848,7 @@ static void render_frame(float seconds) {
     v.history_valid = 1;
 
     gl.UseProgram(v.lens_program);
+    gl.Uniform4f(0, (float)v.width, (float)v.height, 1.0f / (float)v.width, 1.0f / (float)v.height);
     bind(0, GL_TEXTURE_2D, v.history[current]);
     bind(1, GL_TEXTURE_2D, v.depth);
     bind(2, GL_TEXTURE_2D, v.motion);
@@ -1095,6 +1102,8 @@ int viewer_main(const char *scene_path, int screenshot, int validate) {
 
     v.width = 1920;
     v.height = 1080;
+    v.render_width = (u32)(v.width * RENDER_SCALE);
+    v.render_height = (u32)(v.height * RENDER_SCALE);
     if (!gl_context_start(4, 6, validate)) fail("the scene viewer needs OpenGL 4.6");
     gl.Enable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
     gl.PixelStorei(GL_PACK_ALIGNMENT, 4);

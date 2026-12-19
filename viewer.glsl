@@ -1147,6 +1147,7 @@ layout(binding = 2) uniform sampler2D depth_map;
 layout(binding = 3) uniform sampler2D motion_map;
 layout(location = 0) uniform int history_valid;
 layout(location = 1) uniform vec3 jitter;   /* where this frame's samples sit, in pixels from each pixel's centre */
+layout(location = 2) uniform vec4 display;   /* the output's size: width, height and their inverses; resolution is the render's */
 in vec2 uv;
 out vec4 color;
 
@@ -1157,11 +1158,11 @@ vec3 compress(vec3 c) { return c / (1.0 + max(c.r, max(c.g, c.b))); }
 vec3 expand(vec3 c) { return c / max(1.0 - max(c.r, max(c.g, c.b)), 1e-4); }
 
 vec3 history_sample(vec2 at) {   /* Catmull-Rom filtering in five bilinear reads keeps the history sharp */
-    vec2 position = at * resolution.xy, center = floor(position - 0.5) + 0.5, f = position - center;
+    vec2 position = at * display.xy, center = floor(position - 0.5) + 0.5, f = position - center;
     vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
     vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f), w12 = w1 + w2;
-    vec2 p0 = (center - 1.0) * resolution.zw, p3 = (center + 2.0) * resolution.zw;
-    vec2 p12 = (center + w2 / w12) * resolution.zw;
+    vec2 p0 = (center - 1.0) * display.zw, p3 = (center + 2.0) * display.zw;
+    vec2 p12 = (center + w2 / w12) * display.zw;
     vec3 sum = texture(history_map, vec2(p12.x, p0.y)).rgb * (w12.x * w0.y)
              + texture(history_map, vec2(p0.x, p12.y)).rgb * (w0.x * w12.y)
              + texture(history_map, p12).rgb * (w12.x * w12.y)
@@ -1172,9 +1173,12 @@ vec3 history_sample(vec2 at) {   /* Catmull-Rom filtering in five bilinear reads
 }
 
 void main() {
-    ivec2 pixel = ivec2(gl_FragCoord.xy);
+    /* Upscaling: this output pixel's centre, in render pixels, and the render pixel whose
+       jittered sample lies nearest it (Karis 2014; as in TSR and FSR 2). */
+    vec2 position = uv * resolution.xy;
+    ivec2 pixel = clamp(ivec2(floor(position - jitter.xy)), ivec2(0), ivec2(resolution.xy) - 1);
     if (!enabled(ANTI_ALIASING) || history_valid == 0) {
-        color = vec4(texelFetch(current_map, pixel, 0).rgb, 1.0);
+        color = vec4(textureLod(current_map, uv, 0.0).rgb, 1.0);
         return;
     }
     /* Rebuild this pixel's centre from the jittered samples around it, weighted by distance,
@@ -1183,7 +1187,7 @@ void main() {
     float current_weight = 0.0;
     for (int y = -1; y <= 1; y++)
         for (int x = -1; x <= 1; x++) {
-            vec2 offset = vec2(x, y) + jitter.xy;
+            vec2 offset = vec2(pixel + ivec2(x, y)) + 0.5 + jitter.xy - position;
             float w = exp(-2.29 * dot(offset, offset));   /* Gaussian fit to Blackman-Harris */
             current += max(texelFetch(current_map, clamp(pixel + ivec2(x, y), ivec2(0), ivec2(resolution.xy) - 1), 0).rgb, 0.0) * w;
             current_weight += w;
@@ -1545,12 +1549,13 @@ void main() {
 layout(binding = 0) uniform sampler2D image;
 layout(binding = 1) uniform sampler2D depth_map;
 layout(binding = 2) uniform sampler2D motion_map;
+layout(location = 0) uniform vec4 display;   /* the output's size and its inverse; resolution is the render's */
 in vec2 uv;
 out vec4 color;
-const float APERTURE = 7.0, MOST_BLUR = 9.0;   /* pixels of blur, far from focus at 1080p */
+const float APERTURE = 5.0, MOST_BLUR = 8.0;   /* pixels of blur per dioptre away from focus, and the most, at 1080p */
 float blur_at(vec2 at, float focus) {
     float distance = length(world_from_depth(at, textureLod(depth_map, at, 0.0).r) - camera.xyz);
-    return min(APERTURE * abs(1.0 - focus / distance), MOST_BLUR) * resolution.y / 1080.0;
+    return min(APERTURE * abs(1.0 / focus - 1.0 / distance), MOST_BLUR) * display.y / 1080.0;   /* a thin lens blurs by the difference in 1 / distance */
 }
 void main() {
     color = textureLod(image, uv, 0.0);
@@ -1558,10 +1563,10 @@ void main() {
     float noise = pixel_noise(gl_FragCoord.xy);
 
     float depth = textureLod(depth_map, uv, 0.0).r;
-    vec4 motion = texelFetch(motion_map, ivec2(gl_FragCoord.xy), 0);
+    vec4 motion = textureLod(motion_map, uv, 0.0);
     vec4 previous = previous_view_projection * vec4(world_from_depth(uv, depth), 1.0);
     vec2 moved = (uv - (motion.a > 0.0 ? motion.xy : previous.xy / previous.w * 0.5 + 0.5)) * 0.5;   /* half the frame's motion */
-    float moved_pixels = length(moved * resolution.xy);
+    float moved_pixels = length(moved * display.xy);
     if (moved_pixels > 1.0) {
         moved *= min(moved_pixels, 40.0) / moved_pixels;
         vec3 sum = vec3(0.0);
@@ -1577,7 +1582,7 @@ void main() {
     float total = 1.0;
     for (int i = 0; i < 16; i++) {   /* a golden-angle spiral filling the blur disc */
         float r = sqrt((float(i) + noise) / 16.0) * blur, angle = float(i) * 2.39996 + noise * 6.2832;
-        vec2 at = uv + vec2(cos(angle), sin(angle)) * r * resolution.zw;
+        vec2 at = uv + vec2(cos(angle), sin(angle)) * r * display.zw;
         float reach = clamp(blur_at(at, focus) - r + 1.0, 0.0, 1.0);   /* only neighbours blurred enough to reach here */
         sum += textureLod(image, at, 0.0).rgb * reach;
         total += reach;
