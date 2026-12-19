@@ -71,6 +71,13 @@ void __attribute__((noreturn)) exit_program(int code);
 void window_open(const char *title, u32 width, u32 height);
 int window_wait(void);                 /* 0 once the player has quit */
 void window_present(const u32 *pixels, u32 width, u32 height);   /* window size must be a whole multiple */
+
+/* Linux only: show GPU images directly, with no copy through the CPU (linux-dmabuf). */
+typedef struct { int fd; u32 fourcc, stride, offset; u64 modifier; } GpuBuffer;
+void window_fullscreen(void);                         /* call right after window_open */
+int window_add_gpu_buffer(const GpuBuffer *buffer);   /* its index, or -1 if the desktop cannot take GPU buffers */
+int window_free_buffer(void);                         /* one the desktop is not showing; there is one after window_wait */
+void window_present_gpu(int index);
 void *read_file(const char *path, u64 *size);   /* Linux only so far, like the scene viewer that needs it */
 void *allocate_memory(u64 size);                /* zeroed */
 void release_memory(void *memory, u64 size);

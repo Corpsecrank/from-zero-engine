@@ -44,6 +44,7 @@ static struct {
     u32 shadow_map, sky_cube, specular_cube, albedo, normal, depth, occlusion, lit, history[2], bloom[BLOOM_LEVELS], output;
     u32 shadow_target, gbuffer_target, occlusion_target, lit_target, history_target[2], bloom_target[BLOOM_LEVELS];
     u32 output_target, scratch_target;
+    u32 shown[3], shown_target[3], shown_count;   /* images the desktop shows straight from the GPU */
     FrameUniforms uniforms;
     float jitter[2];   /* this frame's sample offset, in pixels */
     float camera[3], yaw, pitch, sun_elevation, sun_azimuth, unjittered[16], exposure_adaptation;
@@ -689,8 +690,8 @@ int viewer_main(const char *scene_path, int screenshot, int validate) {
     print(" images in ");
     print_milliseconds("", now_seconds() - start);
 
-    v.width = screenshot ? 1920 : 1600;
-    v.height = screenshot ? 1080 : 900;
+    v.width = 1920;
+    v.height = 1080;
     if (!gl_context_start(4, 6, validate)) fail("the scene viewer needs OpenGL 4.6");
     gl.Enable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
     gl.PixelStorei(GL_PACK_ALIGNMENT, 4);
@@ -736,12 +737,23 @@ int viewer_main(const char *scene_path, int screenshot, int validate) {
         }
     } else {
         window_open("Scratch Engine - Scene Viewer", v.width, v.height);
+        window_fullscreen();
+        for (u32 i = 0; i < 3; i++) {
+            GpuBuffer buffer;
+            u32 image = texture(GL_TEXTURE_2D, GL_RGBA8, v.width, v.height, 1, GL_NEAREST);
+            if (!gl_export_texture(image, &buffer) || window_add_gpu_buffer(&buffer) != (int)i) break;
+            v.shown[i] = image;
+            v.shown_target[i] = target(1, &v.shown[i], 0);
+            v.shown_count++;
+        }
+        print(v.shown_count ? "Frames go straight from the GPU to the screen\n" : "Frames are copied through the CPU\n");
         print("WASD move, Q/E down/up, Shift faster, drag to look, arrow keys move the sun,\n"
               "1-6 switch shadows, ambient occlusion, indirect light, bloom, anti-aliasing, fog. F12 screenshot, Esc quit.\n");
         place_camera(&VIEWPOINTS[0]);
         double last = now_seconds(), fps_timer = last;
         float smooth_dt = 1.0f / 60.0f;
         u32 frames = 0, shots = 0;
+        const u32 *pixels;
         while (window_wait()) {
             double now = now_seconds();
             float dt = (float)(now - last);
@@ -751,6 +763,8 @@ int viewer_main(const char *scene_path, int screenshot, int validate) {
             move_camera(smooth_dt);
             toggle_features();
             v.exposure_adaptation = 1.0f - 1.0f / (1.0f + 3.0f * dt);   /* settles in about a second */
+            int slot = v.shown_count ? window_free_buffer() : -1;
+            if (slot >= 0) v.output_target = v.shown_target[slot];
             render_frame((float)(now - start));
             if (input.screenshot_requested) {
                 input.screenshot_requested = 0;
@@ -758,8 +772,10 @@ int viewer_main(const char *scene_path, int screenshot, int validate) {
                 append_text(append_number(append_text(path, "Scene Screenshot "), ++shots), ".png");
                 save_view(path);
             }
-            const u32 *pixels = read_frame(0);
-            if (pixels) {
+            if (slot >= 0) {
+                gl.Flush();   /* the desktop waits for the GPU to finish before showing it */
+                window_present_gpu(slot);
+            } else if ((pixels = read_frame(0))) {
                 window_present(pixels, v.width, v.height);
                 release_frame();
             }

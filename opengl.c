@@ -63,6 +63,28 @@ int gl_context_start(int major, int minor, int debug) {
     return 1;
 }
 
+typedef void *(*CreateImage)(EGLDisplay, EGLContext, u32 target, void *buffer, const i32 *attributes);
+typedef u32 (*QueryDmabuf)(EGLDisplay, void *image, i32 *fourcc, i32 *planes, u64 *modifiers);
+typedef u32 (*ExportDmabuf)(EGLDisplay, void *image, i32 *fds, i32 *strides, i32 *offsets);
+
+int gl_export_texture(u32 texture, GpuBuffer *buffer) {
+    CreateImage create_image = (CreateImage)eglGetProcAddress("eglCreateImageKHR");
+    QueryDmabuf query = (QueryDmabuf)eglGetProcAddress("eglExportDMABUFImageQueryMESA");
+    ExportDmabuf export_image = (ExportDmabuf)eglGetProcAddress("eglExportDMABUFImageMESA");
+    if (!create_image || !query || !export_image) return 0;
+    void *image = create_image(display, context, 0x30B1 /* EGL_GL_TEXTURE_2D_KHR */, (void *)(u64)texture, 0);
+    i32 fourcc, planes, fd, stride, offset;
+    if (!image || !query(display, image, &fourcc, &planes, &buffer->modifier) || planes != 1 ||
+        !export_image(display, image, &fd, &stride, &offset)) return 0;
+    /* ponytail: the EGL image lives as long as the program */
+    buffer->fd = fd;
+    buffer->stride = (u32)stride;
+    buffer->offset = (u32)offset;
+    buffer->fourcc = (u32)fourcc;
+    if ((buffer->fourcc & 0xFF) == 'A') buffer->fourcc = (buffer->fourcc & ~0xFFu) | 'X';   /* alpha is not see-through */
+    return 1;
+}
+
 void gl_context_stop(void) {
     eglMakeCurrent(display, 0, 0, 0);
     eglDestroyContext(display, context);

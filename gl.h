@@ -83,7 +83,8 @@ typedef void (*DebugCallback)(u32 source, u32 type, u32 id, u32 severity, i32 le
     X(void *, FenceSync, (u32, u32)) \
     X(u32, ClientWaitSync, (void *, u32, u64)) \
     X(void, DeleteSync, (void *)) \
-    X(void, Finish, (void))
+    X(void, Finish, (void)) \
+    X(void, Flush, (void))
 
 #define DECLARE_FUNCTION(result, name, parameters) result (*name) parameters;
 typedef struct { GL_FUNCTIONS(DECLARE_FUNCTION) } GlFunctions;
@@ -116,6 +117,7 @@ enum {
 /* opengl.c: a headless context of the given version, with debug output counted when asked */
 int gl_context_start(int major, int minor, int debug);
 void gl_context_stop(void);
+int gl_export_texture(u32 texture, GpuBuffer *buffer);   /* share a GL_RGBA8 texture with the desktop; 0 if the driver cannot */
 extern u32 gl_debug_messages;
 u32 gl_shader(u32 kind, u32 part_count, const char *const *parts);
 u32 gl_link(u32 first_shader, u32 second_shader);   /* second may be 0, for a compute program */

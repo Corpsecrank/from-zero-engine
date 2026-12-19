@@ -108,12 +108,13 @@ struct control_header { u64 length; i32 level, type; };
 static struct {
     int socket, configured, sync_done, frame_ready;
     u32 next_id;
-    u32 registry, compositor, shm, wm_base, seat, decoration_manager;
+    u32 registry, compositor, shm, wm_base, seat, decoration_manager, dmabuf;
     u32 surface, xdg_surface, toplevel, keyboard, pointer;
     u32 sync_callback, frame_callback;
 } wl = { .next_id = 2 };   /* id 1 is always the display */
 
-static struct { u32 id; u32 *pixels; int busy; } window_buffer[2];
+static struct { u32 id; u32 *pixels; int busy; } window_buffer[3];
+static int window_buffer_count;
 
 static struct { int dragging; float x, y; } pointer;
 
@@ -155,12 +156,12 @@ static void send_request_with_fd(int fd) {
 
 static void send_request(void) { send_request_with_fd(-1); }
 
-static u32 bind_global(u32 name, const char *interface) {
+static u32 bind_global(u32 name, const char *interface, u32 version) {
     u32 id = new_id();
     begin_request(wl.registry, 0);
     put_u32(name);
     put_string(interface);
-    put_u32(1);   /* version 1 of everything is all we need */
+    put_u32(version);
     put_u32(id);
     send_request();
     return id;
@@ -177,11 +178,12 @@ static int take_received_fd(void) {
 
 static void handle_global(const u32 *args) {
     const char *interface = (const char *)&args[2];
-    if (text_equal(interface, "wl_compositor")) wl.compositor = bind_global(args[0], interface);
-    else if (text_equal(interface, "wl_shm")) wl.shm = bind_global(args[0], interface);
-    else if (text_equal(interface, "xdg_wm_base")) wl.wm_base = bind_global(args[0], interface);
-    else if (text_equal(interface, "wl_seat") && !wl.seat) wl.seat = bind_global(args[0], interface);
-    else if (text_equal(interface, "zxdg_decoration_manager_v1")) wl.decoration_manager = bind_global(args[0], interface);
+    if (text_equal(interface, "wl_compositor")) wl.compositor = bind_global(args[0], interface, 1);
+    else if (text_equal(interface, "wl_shm")) wl.shm = bind_global(args[0], interface, 1);
+    else if (text_equal(interface, "xdg_wm_base")) wl.wm_base = bind_global(args[0], interface, 1);
+    else if (text_equal(interface, "wl_seat") && !wl.seat) wl.seat = bind_global(args[0], interface, 1);
+    else if (text_equal(interface, "zxdg_decoration_manager_v1")) wl.decoration_manager = bind_global(args[0], interface, 1);
+    else if (text_equal(interface, "zwp_linux_dmabuf_v1")) wl.dmabuf = bind_global(args[0], interface, 3);   /* 3: create_immed with modifiers */
 }
 
 static void handle_key(u32 key, u32 pressed) {
@@ -249,7 +251,7 @@ static void handle_event(u32 object, u32 opcode, const u32 *args) {
     } else if (object == wl.pointer) {
         handle_pointer(opcode, args);
     } else {
-        for (int i = 0; i < 2; i++)
+        for (int i = 0; i < window_buffer_count; i++)
             if (object == window_buffer[i].id && opcode == 0) window_buffer[i].busy = 0;
     }
 }
@@ -358,6 +360,7 @@ static void create_buffers(void) {
         put_u32(1);   /* XRGB8888 */
         send_request();
     }
+    window_buffer_count = 2;
 }
 
 void window_open(const char *title, u32 width, u32 height) {
@@ -411,22 +414,20 @@ void window_open(const char *title, u32 width, u32 height) {
     send_request();
     while (!wl.configured) pump_events(-1);
 
-    create_buffers();
     wl.frame_ready = 1;
 }
 
-static void present(const u32 *pixels, u32 width, u32 height, int which) {
-    u32 *out = window_buffer[which].pixels, scale = window_width / width;
-    if (scale == 1) memcpy(out, pixels, (u64)width * height * 4);
-    else for (u32 y = 0; y < height; y++) {   /* each rendered pixel becomes a scale x scale block */
-        const u32 *source = pixels + y * width;
-        u32 *first_row = out + y * scale * window_width;
-        for (u32 x = 0; x < window_width; x++) first_row[x] = source[x / scale];
-        for (u32 copy = 1; copy < scale; copy++)
-            for (u32 x = 0; x < window_width; x++) first_row[copy * window_width + x] = first_row[x];
-    }
-    window_buffer[which].busy = 1;
+void window_fullscreen(void) {
+    begin_request(wl.toplevel, 11);   /* set_fullscreen, on whichever screen the desktop picks */
+    put_u32(0);
+    send_request();
+    begin_request(wl.surface, 6);
+    send_request();
+    roundtrip();
+}
 
+static void show_buffer(int which) {
+    window_buffer[which].busy = 1;
     begin_request(wl.surface, 1);   /* attach */
     put_u32(window_buffer[which].id);
     put_u32(0);
@@ -447,19 +448,69 @@ static void present(const u32 *pixels, u32 width, u32 height, int which) {
     wl.frame_ready = 0;
 }
 
+static void present(const u32 *pixels, u32 width, u32 height, int which) {
+    u32 *out = window_buffer[which].pixels, scale = window_width / width;
+    if (scale == 1) memcpy(out, pixels, (u64)width * height * 4);
+    else for (u32 y = 0; y < height; y++) {   /* each rendered pixel becomes a scale x scale block */
+        const u32 *source = pixels + y * width;
+        u32 *first_row = out + y * scale * window_width;
+        for (u32 x = 0; x < window_width; x++) first_row[x] = source[x / scale];
+        for (u32 copy = 1; copy < scale; copy++)
+            for (u32 x = 0; x < window_width; x++) first_row[copy * window_width + x] = first_row[x];
+    }
+    show_buffer(which);
+}
 
-static int free_buffer(void) { return !window_buffer[0].busy ? 0 : !window_buffer[1].busy ? 1 : -1; }
+int window_add_gpu_buffer(const GpuBuffer *buffer) {
+    if (!wl.dmabuf || window_buffer_count == 3) return -1;
+    u32 params = new_id();
+    begin_request(wl.dmabuf, 1);   /* create_params */
+    put_u32(params);
+    send_request();
+    begin_request(params, 1);   /* add plane 0; the fd travels beside the message */
+    put_u32(0);
+    put_u32(buffer->offset);
+    put_u32(buffer->stride);
+    put_u32((u32)(buffer->modifier >> 32));
+    put_u32((u32)buffer->modifier);
+    send_request_with_fd(buffer->fd);
+    int index = window_buffer_count++;
+    window_buffer[index].id = new_id();
+    begin_request(params, 3);   /* create_immed */
+    put_u32(window_buffer[index].id);
+    put_u32(window_width);
+    put_u32(window_height);
+    put_u32(buffer->fourcc);
+    put_u32(0);
+    send_request();
+    begin_request(params, 0);   /* destroy */
+    send_request();
+    return index;
+}
+
+void window_present_gpu(int index) { show_buffer(index); }
+
+
+int window_free_buffer(void) {
+    if (!window_buffer_count) return 0;   /* the CPU path makes its buffers on first use */
+    for (int i = 0; i < window_buffer_count; i++)
+        if (!window_buffer[i].busy) return i;
+    return -1;
+}
 
 int window_wait(void) {
     for (;;) {
-        int can_draw = wl.frame_ready && free_buffer() >= 0;
+        int can_draw = wl.frame_ready && window_free_buffer() >= 0;
         pump_events(can_draw ? 0 : 1000);   /* drain input without waiting when a frame is due */
         if (input.quit_requested) return 0;
         if (can_draw) return 1;
     }
 }
 
-void window_present(const u32 *pixels, u32 width, u32 height) { present(pixels, width, height, free_buffer()); }
+void window_present(const u32 *pixels, u32 width, u32 height) {
+    if (!window_buffer_count) create_buffers();
+    present(pixels, width, height, window_free_buffer());
+}
 
 /* ======================================================================
    Entry point: there is no C runtime, so we start at _start ourselves
