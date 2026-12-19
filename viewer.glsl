@@ -11,6 +11,8 @@
      bloom        Jimenez, "Next Generation Post Processing in Call of Duty:
                   Advanced Warfare" (SIGGRAPH 2014)
      tone mapping ACES, as fitted by Stephen Hill
+     volumetric fog Hillaire, "Physically Based and Unified Volumetric Rendering
+                  in Frostbite" (SIGGRAPH 2015): its energy-conserving step
      normal maps  Schüler, "Normal Mapping without Precomputed Tangents" (2013)
      indirect light Majercik et al., "Dynamic Diffuse Global Illumination with
                   Ray-Traced Irradiance Fields" (JCGT 2019): probes updated
@@ -354,6 +356,42 @@ void main() {
 }
 #endif
 
+#ifdef FOG_FRAGMENT
+layout(binding = 0) uniform sampler2D depth_map;
+layout(binding = 1) uniform sampler2DShadow shadow_map;
+layout(binding = 2) uniform sampler2D irradiance_atlas;
+layout(binding = 3) uniform sampler2D distance_atlas;
+in vec2 uv;
+out vec4 color;   /* light scattered toward the camera; a: how much of what lies behind still shows */
+const float FOG_DENSITY = 0.007, FOG_REACH = 60.0;
+void main() {
+    if (!enabled(FOG)) {
+        color = vec4(0.0, 0.0, 0.0, 1.0);
+        return;
+    }
+    vec3 start = camera.xyz, ray = world_from_depth(uv, textureLod(depth_map, uv, 0.0).r) - start;
+    float distance = min(length(ray), FOG_REACH);
+    vec3 direction = ray / length(ray);
+    const int STEPS = 24;
+    float step_length = distance / float(STEPS), noise = pixel_noise(gl_FragCoord.xy);
+    float g = 0.6, mu = dot(direction, sun.xyz);
+    float phase = (1.0 - g * g) / (4.0 * PI * pow(1.0 + g * g - 2.0 * g * mu, 1.5));   /* Henyey-Greenstein: dust scatters forward */
+    vec3 sun_light = sunlight() * phase;
+    vec3 ambient = enabled(INDIRECT) ? sample_probes(irradiance_atlas, distance_atlas, start + direction * distance * 0.5, -direction, -direction)
+                                     : vec3(0.0);   /* light bounced into the air, from the probes halfway along */
+    float step_transmittance = exp(-FOG_DENSITY * step_length), transmittance = 1.0;
+    vec3 scattered = vec3(0.0);
+    for (int i = 0; i < STEPS; i++) {
+        vec3 p = start + direction * ((float(i) + noise) * step_length);
+        vec4 s = shadow_matrix * vec4(p, 1.0);
+        float lit = texture(shadow_map, vec3(s.xy, s.z - 0.0005));
+        scattered += transmittance * (sun_light * lit + ambient) * (1.0 - step_transmittance);
+        transmittance *= step_transmittance;
+    }
+    color = vec4(scattered, transmittance);
+}
+#endif
+
 #ifdef LIGHTING_FRAGMENT
 layout(binding = 0) uniform sampler2D albedo_metallic_map;
 layout(binding = 1) uniform sampler2D normal_roughness_map;
@@ -363,10 +401,16 @@ layout(binding = 4) uniform samplerCube sky_specular;
 layout(binding = 5) uniform sampler2DShadow shadow_map;
 layout(binding = 6) uniform sampler2D irradiance_atlas;
 layout(binding = 7) uniform sampler2D distance_atlas;
+layout(binding = 8) uniform sampler2D fog_map;
 in vec2 uv;
 out vec4 color;
 
 const float SPECULAR_LEVELS = 6.0;
+
+vec4 through_fog(vec3 radiance) {
+    vec4 fog = textureLod(fog_map, uv, 0.0);
+    return vec4(radiance * fog.a + fog.rgb, 1.0);
+}
 
 float sun_shadow(vec3 p, vec3 n) {
     if (!enabled(SHADOWS)) return 1.0;
@@ -393,7 +437,7 @@ void main() {
     if (depth == 1.0) {   /* sky, with the sun's disc */
         vec3 direction = -view, sky = textureLod(sky_specular, direction, 0.0).rgb;
         float disc = smoothstep(0.99996, 0.99998, dot(direction, sun.xyz));
-        color = vec4(sky + min(sun_light * disc * 2000.0, vec3(30000.0)), 1.0);
+        color = through_fog(sky + min(sun_light * disc * 2000.0, vec3(30000.0)));
         return;
     }
     vec4 albedo_metallic = texelFetch(albedo_metallic_map, pixel, 0);
@@ -418,7 +462,7 @@ void main() {
     vec3 reflected = textureLod(sky_specular, reflect(-view, n), roughness * (SPECULAR_LEVELS - 1.0)).rgb * reflection_scale;
     float specular_occlusion = clamp(pow(nv + visibility, exp2(-16.0 * a - 1.0)) - 1.0 + visibility, 0.0, 1.0);
     ambient += reflected * environment_brdf(f0, roughness, nv) * specular_occlusion;
-    color = vec4(direct + ambient, 1.0);
+    color = through_fog(direct + ambient);
 }
 #endif
 

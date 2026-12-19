@@ -34,9 +34,12 @@ INTERNAL void *memset(void *destination, int value, u64 count) {
     return destination;
 }
 
+typedef u64 __attribute__((may_alias, aligned(1))) Word;   /* any alignment, any type underneath */
+
 INTERNAL void *memcpy(void *destination, const void *source, u64 count) {
     u8 *out = destination;
     const u8 *in = source;
+    for (; count >= 8; count -= 8, out += 8, in += 8) *(Word *)out = *(const Word *)in;   /* frames are megabytes */
     while (count--) *out++ = *in++;
     return destination;
 }
@@ -864,7 +867,9 @@ static int play(const Backend *backend, int validate) {
 int engine_main(int argument_count, char **arguments) {
     const Backend *backend = &software_backend;
     int validate = 0, screenshot = 0, compare = 0;
+#ifdef GPU_BACKENDS
     const char *scene = 0;
+#endif
     for (int i = 1; i < argument_count; i++) {
         if (text_equal(arguments[i], "--validate")) validate = 1;
         else if (text_equal(arguments[i], "--screenshot")) screenshot = 1;

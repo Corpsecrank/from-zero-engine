@@ -1,7 +1,7 @@
 /* The scene viewer: a deferred, physically based OpenGL renderer for glTF
    scenes. Each frame: sun shadow map (only when the sun moves), G-buffer,
    light probe update (rays traced through a BVH on the GPU), ambient
-   occlusion, lighting, temporal anti-aliasing, bloom, auto exposure and tone
+   occlusion, volumetric fog, lighting, temporal anti-aliasing, bloom, auto exposure and tone
    mapping. The shaders are in viewer.glsl, built into the program. */
 
 #include "scene.h"
@@ -35,6 +35,7 @@ static struct {
     u32 width, height, frame_number, features;
     u32 vertex_array, vertex_buffer, index_buffer, uniform_buffer, exposure_buffer, readback[2];
     u32 *image_textures, white_texture, flat_normal_texture;
+    u32 fog_program, fog, fog_target;
     u32 shadow_program, gbuffer_program, sky_program, specular_program, occlusion_program, lighting_program;
     u32 anti_aliasing_program, bloom_down_program, bloom_up_program, exposure_program, final_program;
     u32 material_color_program, probe_trace_program, probe_irradiance_program, probe_distance_program;
@@ -271,6 +272,8 @@ static void create_targets(void) {
     v.gbuffer_target = target(2, gbuffer, v.depth);
     v.occlusion = texture(GL_TEXTURE_2D, GL_R8, w, h, 1, GL_NEAREST);
     v.occlusion_target = target(1, &v.occlusion, 0);
+    v.fog = texture(GL_TEXTURE_2D, GL_RGBA16F, w / 2, h / 2, 1, GL_LINEAR);   /* fog is soft: half resolution is plenty */
+    v.fog_target = target(1, &v.fog, 0);
     v.lit = texture(GL_TEXTURE_2D, GL_RGBA16F, w, h, 1, GL_NEAREST);
     v.lit_target = target(1, &v.lit, 0);
     for (int i = 0; i < 2; i++) {
@@ -388,6 +391,7 @@ static void create_programs(void) {
     v.specular_program = program("FULLSCREEN_VERTEX", "SPECULAR_FILTER_FRAGMENT");
     v.occlusion_program = program("FULLSCREEN_VERTEX", "AMBIENT_OCCLUSION_FRAGMENT");
     v.lighting_program = program("FULLSCREEN_VERTEX", "LIGHTING_FRAGMENT");
+    v.fog_program = program("FULLSCREEN_VERTEX", "FOG_FRAGMENT");
     v.anti_aliasing_program = program("FULLSCREEN_VERTEX", "ANTI_ALIASING_FRAGMENT");
     v.bloom_down_program = program("FULLSCREEN_VERTEX", "BLOOM_DOWN_FRAGMENT");
     v.bloom_up_program = program("FULLSCREEN_VERTEX", "BLOOM_UP_FRAGMENT");
@@ -520,6 +524,13 @@ static void render_frame(float seconds) {
     bind(1, GL_TEXTURE_2D, v.normal);
     fullscreen(v.occlusion_target, v.width, v.height);
 
+    gl.UseProgram(v.fog_program);
+    bind(0, GL_TEXTURE_2D, v.depth);
+    bind(1, GL_TEXTURE_2D, v.shadow_map);
+    bind(2, GL_TEXTURE_2D, v.irradiance_atlas);
+    bind(3, GL_TEXTURE_2D, v.distance_atlas);
+    fullscreen(v.fog_target, v.width / 2, v.height / 2);
+
     gl.UseProgram(v.lighting_program);
     bind(0, GL_TEXTURE_2D, v.albedo);
     bind(1, GL_TEXTURE_2D, v.normal);
@@ -529,6 +540,7 @@ static void render_frame(float seconds) {
     bind(5, GL_TEXTURE_2D, v.shadow_map);
     bind(6, GL_TEXTURE_2D, v.irradiance_atlas);
     bind(7, GL_TEXTURE_2D, v.distance_atlas);
+    bind(8, GL_TEXTURE_2D, v.fog);
     fullscreen(v.lit_target, v.width, v.height);
 
     u32 current = v.frame_number & 1;

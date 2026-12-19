@@ -417,7 +417,8 @@ void window_open(const char *title, u32 width, u32 height) {
 
 static void present(const u32 *pixels, u32 width, u32 height, int which) {
     u32 *out = window_buffer[which].pixels, scale = window_width / width;
-    for (u32 y = 0; y < height; y++) {   /* each rendered pixel becomes a scale x scale block */
+    if (scale == 1) memcpy(out, pixels, (u64)width * height * 4);
+    else for (u32 y = 0; y < height; y++) {   /* each rendered pixel becomes a scale x scale block */
         const u32 *source = pixels + y * width;
         u32 *first_row = out + y * scale * window_width;
         for (u32 x = 0; x < window_width; x++) first_row[x] = source[x / scale];
