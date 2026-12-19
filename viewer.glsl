@@ -30,13 +30,14 @@ layout(std140, binding = 0) uniform FrameUniforms {
     mat4 ray_rotation;               /* random each frame, so probe rays cover every direction over time */
     vec4 probe_grid;                 /* first probe's position; w: spacing */
     uvec4 probe_counts;              /* probes along x, y, z; w: probe tiles per atlas row */
+    vec4 light_position[8];          /* local lights; options.z of them are in use */
+    vec4 light_color[8];             /* irradiance at 1 m */
 };
 
 const float PI = 3.14159265;
 const vec3 SPOUT = vec3(-0.5, 1.1, -0.25);   /* top of the plinth add_pool puts in the water */
 const float WATER_LEVEL = 0.36;
-const vec3 LAMP = vec3(-0.5, 1.08, 0.49);   /* centre of the lantern add_pool puts on the rim */
-const vec3 LAMP_INTENSITY = vec3(1.0, 0.62, 0.3) * 3.0;   /* warm, like a candle or old bulb; irradiance at 1 m */
+const float LIGHT_RANGE = 8.0;   /* LIGHT_RANGE in viewer.c: local lights fade to nothing by here */
 const uint SPOUT_DROPLETS = 3000u;   /* instances past these are splash; SPOUT_DROPLETS in viewer.c */
 const uint SPRAY_SPLASH = 3000u;     /* splash drops; SPRAY_DROPLETS - SPOUT_DROPLETS in viewer.c */
 const uint FOAM_BUBBLES = 4000u;     /* drawn after the drops; FOAM_BUBBLES in viewer.c */
@@ -250,13 +251,29 @@ float fractal_noise(vec2 p) {   /* three octaves, still in 0..1 */
 
 float luminance(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 
-/* Light from the lantern reaching p: inverse square, faded to nothing by 6 m (Karis 2013).
-   ponytail: casts no shadows; add a cube shadow map if light through walls shows. */
-vec3 lamp_light(vec3 p, out vec3 toward) {
-    vec3 offset = LAMP - p;
-    float d2 = dot(offset, offset), fade = clamp(1.0 - d2 * d2 / 1296.0, 0.0, 1.0);
+/* Light from local light i reaching p: inverse square, faded to nothing at LIGHT_RANGE (Karis 2013). */
+vec3 local_light(uint i, vec3 p, out vec3 toward) {
+    vec3 offset = light_position[i].xyz - p;
+    float d2 = max(dot(offset, offset), 1e-6), fade = clamp(1.0 - d2 * d2 / (LIGHT_RANGE * LIGHT_RANGE * LIGHT_RANGE * LIGHT_RANGE), 0.0, 1.0);
     toward = offset * inversesqrt(d2);
-    return LAMP_INTENSITY * fade * fade / max(d2, 0.01);
+    return light_color[i].rgb * fade * fade / max(d2, 0.01);
+}
+
+/* How much of local light i reaches p past whatever its cube shadow map saw. Several taps
+   spread across a flame-sized source soften the edges; one tap is enough for probes.
+   ponytail: the softening is the same at any distance from the blocker, unlike the sun's PCSS. */
+float local_shadow(samplerCubeArrayShadow maps, uint i, vec3 p, vec3 n, float noise, int taps) {
+    vec3 from_light = p + n * 0.02 - light_position[i].xyz;
+    float d = length(from_light), compare = d / LIGHT_RANGE - 0.002;
+    if (taps == 1) return texture(maps, vec4(from_light, float(i)), compare);
+    vec3 side = normalize(cross(from_light, abs(from_light.y) < 0.99 * d ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0)));
+    vec3 other = cross(from_light / d, side);
+    float lit = 0.0;
+    for (int k = 0; k < taps; k++) {
+        float r = sqrt((float(k) + 0.5) / float(taps)) * 0.03, angle = (float(k) + noise) * 2.39996;
+        lit += texture(maps, vec4(from_light + (side * cos(angle) + other * sin(angle)) * r, float(i)), compare);
+    }
+    return lit / float(taps);
 }
 
 /* ================================================================ stages */
@@ -451,13 +468,16 @@ void main() {
     float a = 0.08 * 0.08, nl = max(dot(n, sun.xyz), 0.0);
     float glint = ggx_distribution(a * a, max(dot(n, h), 0.0)) * smith_visibility(a, nv, nl) * nl;
     vec3 own = reflected * reflectance * film + sunlight() * lit * min(glint * (bubble.w > 0.0 ? 0.04 : 0.02), 20.0);   /* 0.02: water's Fresnel at the glint */
-    vec3 toward_lamp, lamp = lamp_light(world_position, toward_lamp);
-    vec3 lamp_half = normalize(view + toward_lamp);
-    float lamp_nl = max(dot(n, toward_lamp), 0.0);
-    own += lamp * min(ggx_distribution(a * a, max(dot(n, lamp_half), 0.0)) * smith_visibility(a, nv, lamp_nl) * lamp_nl * 0.02, 20.0);
+    vec3 lamps = vec3(0.0);   /* ponytail: no shadows from local lights on drops and bubbles */
+    for (uint i = 0u; i < options.z; i++) {
+        vec3 toward, light = local_light(i, world_position, toward);
+        float light_nl = max(dot(n, toward), 0.0);
+        own += light * min(ggx_distribution(a * a, max(dot(n, normalize(view + toward)), 0.0)) * smith_visibility(a, nv, light_nl) * light_nl * 0.02, 20.0);
+        lamps += light;
+    }
     /* air churned into a drop scatters a little light of its own; a bubble's film does not */
     if (bubble.w == 0.0) own += 0.02 * (enabled(INDIRECT) ? sample_probes(irradiance_atlas, distance_atlas, world_position, view, view) : vec3(0.1))
-         + 0.004 * sunlight() * lit + 0.02 * lamp;
+         + 0.004 * sunlight() * lit + 0.02 * lamps;
     own *= 1.0 + aerated * 3.0;
     if (bubble.w > 0.0) own += reflected * 0.5 * edge * edge;   /* a little milky, brightest at the rim where the film is seen edge-on */
     own *= textureLod(fog_map, gl_FragCoord.xy * resolution.zw, 0.0).a;
@@ -478,13 +498,22 @@ void main() {   /* one triangle that covers the screen */
 }
 #endif
 
-#if defined(GBUFFER_FRAGMENT) || defined(SHADOW_FRAGMENT)
+#if defined(GBUFFER_FRAGMENT) || defined(SHADOW_FRAGMENT) || defined(LIGHT_SHADOW_FRAGMENT)
 layout(binding = 0) uniform sampler2D base_color_map;
 layout(location = 1) uniform vec4 base_color_factor;
 layout(location = 2) uniform vec3 material;   /* metallic, roughness, alpha cutoff (0: opaque, -1: water) */
 in vec3 world_position;
 in vec3 world_normal;
 in vec2 uv;
+#endif
+
+#ifdef LIGHT_SHADOW_FRAGMENT
+/* A local light's cube shadow map holds the distance to the nearest surface, over LIGHT_RANGE. */
+layout(location = 3) uniform vec3 light_at;
+void main() {
+    if (material.z > 0.0 && texture(base_color_map, uv).a * base_color_factor.a < material.z) discard;
+    gl_FragDepth = distance(world_position, light_at) / LIGHT_RANGE;
+}
 #endif
 
 #ifdef SHADOW_FRAGMENT
@@ -735,6 +764,7 @@ layout(binding = 7) uniform sampler2D distance_atlas;
 layout(binding = 8) uniform sampler2D fog_map;
 layout(binding = 9) uniform sampler2D shadow_depth;      /* the shadow map again, read as plain depth */
 layout(binding = 10) uniform sampler2D previous_frame;   /* last frame's lit image, for reflections */
+layout(binding = 11) uniform samplerCubeArrayShadow light_shadows;
 layout(location = 0) uniform int previous_valid;
 in vec2 uv;
 out vec4 color;
@@ -850,8 +880,16 @@ void main() {
     vec3 l = sun.xyz;
     float nl = max(dot(n, l), 0.0);
     vec3 direct = reflected_light(n, view, l, diffuse_color, f0, a) * sun_light * (nl > 0.0 ? sun_shadow(p, n) : 0.0);
-    vec3 toward_lamp, lamp = lamp_light(p, toward_lamp);
-    direct += reflected_light(n, view, toward_lamp, diffuse_color, f0, a) * lamp;
+    vec3 through_leaves = vec3(0.0);   /* local light coming through a leaf from behind */
+    float noise = pixel_noise(gl_FragCoord.xy + 11.0);
+    for (uint i = 0u; i < options.z; i++) {
+        vec3 toward, light = local_light(i, p, toward);
+        float facing_light = dot(n, toward);
+        if (max(light.r, max(light.g, light.b)) < 1e-4 || (facing_light <= 0.0 && !foliage)) continue;
+        float lit = enabled(SHADOWS) ? local_shadow(light_shadows, i, p, facing_light > 0.0 ? n : -n, noise, 8) : 1.0;
+        direct += reflected_light(n, view, toward, diffuse_color, f0, a) * light * lit;
+        through_leaves += light * max(-facing_light, 0.0) * lit;
+    }
 
     /* Irradiance is kept divided by pi (the cosine-weighted mean of incoming light), so albedo multiplies it directly. */
     float visibility = texelFetch(occlusion_map, pixel, 0).r;
@@ -880,7 +918,7 @@ void main() {
         vec3 transmittance = diffuse_color * 0.8;
         float through = max(-dot(n, l), 0.0);
         if (through > 0.0) direct += transmittance / PI * sun_light * through * sun_shadow(p, -n);
-        direct += transmittance / PI * lamp * max(-dot(n, toward_lamp), 0.0);
+        direct += transmittance / PI * through_leaves;
         vec3 behind = enabled(INDIRECT) ? sample_probes(irradiance_atlas, distance_atlas, p, -n, view)
                                         : textureLod(sky_specular, -n, SPECULAR_LEVELS - 1.0).rgb;
         ambient += transmittance * behind * visibility;
@@ -907,6 +945,7 @@ layout(binding = 0) uniform sampler2DShadow shadow_map;
 layout(binding = 1) uniform samplerCube sky;
 layout(binding = 2) uniform sampler2D irradiance_atlas;
 layout(binding = 3) uniform sampler2D distance_atlas;
+layout(binding = 4) uniform samplerCubeArrayShadow light_shadows;
 layout(rgba16f, binding = 0) uniform writeonly image2D ray_results;   /* x: ray, y: probe slot; a: distance, negative inside geometry */
 layout(location = 1) uniform uint probe_phase;
 layout(location = 2) uniform uint probe_step;
@@ -985,8 +1024,11 @@ void main() {
             vec3 p = origin + direction * distance, albedo = material_colors[material & 0x7FFFFFFFu].rgb;
             vec4 s = shadow_matrix * vec4(p + n * 0.05, 1.0);
             vec3 light = sunlight() * max(dot(n, sun.xyz), 0.0) * texture(shadow_map, vec3(s.xy, s.z - 0.0003)) / PI;
-            vec3 toward_lamp, lamp = lamp_light(p, toward_lamp);
-            light += lamp * max(dot(n, toward_lamp), 0.0) / PI;
+            for (uint i = 0u; i < options.z; i++) {
+                vec3 toward, local = local_light(i, p, toward);
+                float facing_light = dot(n, toward);
+                if (facing_light > 0.0) light += local * facing_light * local_shadow(light_shadows, i, p, n, 0.0, 1) / PI;
+            }
             if (first_update == 0) light += sample_probes(irradiance_atlas, distance_atlas, p, n, -direction);   /* earlier bounces */
             result = vec4(albedo * light, distance);
         }

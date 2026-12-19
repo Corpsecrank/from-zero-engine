@@ -18,6 +18,9 @@ __asm__(".section .rodata\n.global viewer_glsl\n.hidden viewer_glsl\nviewer_glsl
 #define PROBE_RAYS 128          /* matches viewer.glsl */
 #define PROBE_TILES_PER_ROW 128
 #define NEAR 0.05f
+#define MAX_LIGHTS 8            /* matches the arrays in viewer.glsl */
+#define LIGHT_RANGE 8.0f        /* matches viewer.glsl */
+#define LIGHT_SHADOW_SIZE 512
 #define FAR 200.0f
 #define SPOUT_DROPLETS 3000     /* matches viewer.glsl */
 #define SPRAY_DROPLETS 6000     /* the first SPOUT_DROPLETS leave the spout, the rest splash */
@@ -34,7 +37,18 @@ typedef struct {   /* matches FrameUniforms in viewer.glsl (std140) */
     u32 options[4];
     float ray_rotation[16], probe_grid[4];
     u32 probe_counts[4];
+    float light_position[MAX_LIGHTS][4], light_color[MAX_LIGHTS][4];
 } FrameUniforms;
+
+/* Local lights: the lantern on the pool's rim, and fire in the four bowls hanging in the arcade. */
+static const struct { float position[3], color[3]; int fire; } LIGHTS[] = {
+    { { -0.5f, 1.08f, 0.49f }, { 3.0f, 1.86f, 0.9f }, 0 },   /* the lantern add_pool builds */
+    { { 3.9f, 1.16f, -1.76f }, { 4.0f, 2.0f, 0.7f }, 1 },
+    { { -4.95f, 1.16f, -1.76f }, { 4.0f, 2.0f, 0.7f }, 1 },
+    { { -4.95f, 1.16f, 1.15f }, { 4.0f, 2.0f, 0.7f }, 1 },
+    { { 3.9f, 1.16f, 1.15f }, { 4.0f, 2.0f, 0.7f }, 1 },
+};
+#define LIGHT_COUNT (sizeof LIGHTS / sizeof LIGHTS[0])
 
 static struct {
     Scene scene;
@@ -42,6 +56,7 @@ static struct {
     u32 vertex_array, vertex_buffer, index_buffer, uniform_buffer, exposure_buffer, readback[2];
     u32 *image_textures, white_texture, flat_normal_texture;
     u32 fog_program, fog, fog_target;
+    u32 light_shadow_program, light_shadows, light_shadow_target;
     u32 spray_program, wave_program, impact_program, wave[2], wave_target[2], wave_current;
     float wave_time;
     u32 shadow_program, gbuffer_program, sky_program, specular_program, occlusion_program, lighting_program;
@@ -295,6 +310,16 @@ static void create_targets(void) {
     v.lit = texture(GL_TEXTURE_2D, GL_RGBA16F, w, h, 1, GL_NEAREST);
     v.lit_target = target(1, &v.lit, 0);
     v.spray_target = target(1, &v.lit, v.depth);
+    gl.GenTextures(1, &v.light_shadows);
+    gl.BindTexture(GL_TEXTURE_CUBE_MAP_ARRAY, v.light_shadows);
+    gl.TexStorage3D(GL_TEXTURE_CUBE_MAP_ARRAY, 1, GL_DEPTH_COMPONENT32F, LIGHT_SHADOW_SIZE, LIGHT_SHADOW_SIZE, MAX_LIGHTS * 6);
+    gl.TexParameteri(GL_TEXTURE_CUBE_MAP_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    gl.TexParameteri(GL_TEXTURE_CUBE_MAP_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    gl.TexParameteri(GL_TEXTURE_CUBE_MAP_ARRAY, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
+    gl.TexParameteri(GL_TEXTURE_CUBE_MAP_ARRAY, GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
+    gl.GenFramebuffers(1, &v.light_shadow_target);
+    gl.BindFramebuffer(GL_FRAMEBUFFER, v.light_shadow_target);
+    gl.DrawBuffers(0, 0);
     for (int i = 0; i < 2; i++) {
         v.wave[i] = texture(GL_TEXTURE_2D, GL_RGBA32F, WAVE_WIDTH, WAVE_HEIGHT, 1, GL_LINEAR);
         v.wave_target[i] = target(1, &v.wave[i], 0);
@@ -413,6 +438,7 @@ static void create_programs(void) {
     v.shadow_program = program("SCENE_VERTEX", "SHADOW_FRAGMENT");
     v.gbuffer_program = program("SCENE_VERTEX", "GBUFFER_FRAGMENT");
     v.spray_program = program("SPRAY_VERTEX", "SPRAY_FRAGMENT");
+    v.light_shadow_program = program("SCENE_VERTEX", "LIGHT_SHADOW_FRAGMENT");
     v.wave_program = program("WAVE_COMPUTE", 0);
     v.impact_program = program("IMPACT_VERTEX", "IMPACT_FRAGMENT");
     v.sky_program = program("FULLSCREEN_VERTEX", "SKY_FRAGMENT");
@@ -438,6 +464,7 @@ static void draw_scene(int shadow_pass) {
     for (u32 i = 0; i < s->primitive_count; i++) {
         const Primitive *p = &s->primitives[i];
         const Material *m = &s->materials[p->material];
+        if (shadow_pass && m->lamp) continue;   /* glass a light shines out through */
         if (!shadow_pass || m->alpha_mask) {
             bind(0, GL_TEXTURE_2D, m->base_color >= 0 ? v.image_textures[m->base_color] : v.white_texture);
             bind(1, GL_TEXTURE_2D, m->normal >= 0 ? v.image_textures[m->normal] : v.flat_normal_texture);
@@ -499,6 +526,7 @@ static void update_probes(void) {
     bind(1, GL_TEXTURE_CUBE_MAP, v.sky_cube);
     bind(2, GL_TEXTURE_2D, v.irradiance_atlas);
     bind(3, GL_TEXTURE_2D, v.distance_atlas);
+    bind(4, GL_TEXTURE_CUBE_MAP_ARRAY, v.light_shadows);
     gl.BindImageTexture(0, v.ray_results, 0, 0, 0, GL_WRITE_ONLY, GL_RGBA16F);
     gl.Uniform1ui(1, phase);
     gl.Uniform1ui(2, v.probe_step);
@@ -519,6 +547,36 @@ static void update_probes(void) {
     }
     gl.MemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT);
     v.probes_fresh = 0;
+}
+
+/* Each local light's view of the scene in six directions, as distances. The scene and lights
+   stand still, so this is drawn once. */
+static void render_light_shadows(void) {
+    static const float FACES[6][2][3] = {   /* the direction each cube face looks, and its up, as OpenGL lays out cube maps */
+        { { 1, 0, 0 }, { 0, -1, 0 } }, { { -1, 0, 0 }, { 0, -1, 0 } }, { { 0, 1, 0 }, { 0, 0, 1 } },
+        { { 0, -1, 0 }, { 0, 0, -1 } }, { { 0, 0, 1 }, { 0, -1, 0 } }, { { 0, 0, -1 }, { 0, -1, 0 } },
+    };
+    const float near = 0.02f;
+    float projection[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, (LIGHT_RANGE + near) / (near - LIGHT_RANGE), -1, 0, 0, 2 * LIGHT_RANGE * near / (near - LIGHT_RANGE), 0 };
+    gl.BindFramebuffer(GL_FRAMEBUFFER, v.light_shadow_target);
+    gl.Viewport(0, 0, LIGHT_SHADOW_SIZE, LIGHT_SHADOW_SIZE);
+    gl.Enable(GL_DEPTH_TEST);
+    gl.DepthFunc(GL_LESS);
+    gl.UseProgram(v.light_shadow_program);
+    for (u32 i = 0; i < LIGHT_COUNT; i++) {
+        gl.Uniform3f(3, LIGHTS[i].position[0], LIGHTS[i].position[1], LIGHTS[i].position[2]);
+        for (u32 face = 0; face < 6; face++) {
+            float right[3], view[16], transform[16];
+            cross3(right, FACES[face][0], FACES[face][1]);
+            view_matrix(view, LIGHTS[i].position, right, FACES[face][1], FACES[face][0]);
+            multiply(transform, projection, view);
+            gl.FramebufferTextureLayer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, v.light_shadows, 0, (i32)(i * 6 + face));
+            gl.Clear(GL_DEPTH_BUFFER_BIT);
+            gl.UniformMatrix4fv(0, 1, 0, transform);
+            draw_scene(1);
+        }
+    }
+    gl.Disable(GL_DEPTH_TEST);
 }
 
 /* Steps the pool's waves at a fixed rate, which the wave equation needs to stay stable. */
@@ -575,6 +633,16 @@ static void render_frame(float seconds) {
     v.uniforms.resolution[3] = 1.0f / (float)v.height;
     v.uniforms.options[0] = v.features;
     v.uniforms.options[1] = v.frame_number;
+    v.uniforms.options[2] = LIGHT_COUNT;
+    for (u32 i = 0; i < LIGHT_COUNT; i++) {
+        /* fire flickers: a few unrelated wobbles summed */
+        float flicker = LIGHTS[i].fire ? 0.82f + 0.1f * sine(seconds * 13.0f + (float)i * 1.7f)
+                                           + 0.05f * sine(seconds * 31.7f + (float)i * 4.1f) + 0.03f * sine(seconds * 71.0f + (float)i) : 1.0f;
+        for (int k = 0; k < 3; k++) {
+            v.uniforms.light_position[i][k] = LIGHTS[i].position[k];
+            v.uniforms.light_color[i][k] = LIGHTS[i].color[k] * flicker;
+        }
+    }
     random_rotation(v.uniforms.ray_rotation);
     gl.BindBuffer(GL_UNIFORM_BUFFER, v.uniform_buffer);
     gl.BufferSubData(GL_UNIFORM_BUFFER, 0, sizeof v.uniforms, &v.uniforms);
@@ -620,6 +688,7 @@ static void render_frame(float seconds) {
     gl.BindSampler(9, v.plain_depth_sampler);
     u32 current = v.frame_number & 1;
     bind(10, GL_TEXTURE_2D, v.history[current ^ 1]);
+    bind(11, GL_TEXTURE_CUBE_MAP_ARRAY, v.light_shadows);
     gl.Uniform1i(0, v.history_valid);
     fullscreen(v.lit_target, v.width, v.height);
     gl.BindSampler(9, 0);
@@ -694,6 +763,7 @@ static const Viewpoint VIEWPOINTS[] = {   /* for screenshots */
     { 6.0f, 6.4f, 4.6f, -0.9f, -0.35f },       /* from the gallery, down into the courtyard */
     { 2.9f, 0.8f, -0.75f, -1.42f, -0.08f },    /* low along the pool */
     { 0.45f, 0.75f, -0.25f, -1.5708f, -0.3f }, /* close on where the fountain lands */
+    { 3.9f, 1.3f, 0.2f, 0.0f, -0.12f },        /* a hanging fire bowl in the arcade */
 };
 
 static void place_camera(const Viewpoint *at) {
@@ -763,8 +833,9 @@ static void print_milliseconds(const char *label, double seconds) {
 
 /* Sponza has no water, so the viewer adds a stone basin of it down the courtyard. */
 #define POOL_BOXES 6
-#define POOL_VERTICES ((POOL_BOXES + 1) * 24 + 4)   /* the boxes, the lantern, the water */
-#define POOL_INDICES ((POOL_BOXES + 1) * 36 + 6)
+#define GLOWS 5   /* the lantern and the four fires */
+#define POOL_VERTICES ((POOL_BOXES + GLOWS) * 24 + 4)   /* the boxes, the glowing ones, the water */
+#define POOL_INDICES ((POOL_BOXES + GLOWS) * 36 + 6)
 
 static void add_quad(Scene *s, const float corner[4][3], const float normal[3]) {
     u32 first = s->vertex_count;
@@ -851,7 +922,12 @@ static void add_pool(Scene *s) {
     lantern->first_index = s->index_count;
     const float lantern_low[3] = { -0.58f, 1.0f, 0.41f }, lantern_high[3] = { -0.42f, 1.16f, 0.57f };   /* LAMP in viewer.glsl is its centre */
     add_box(s, lantern_low, lantern_high);
-    lantern->index_count = 36;
+    for (u32 i = 1; i < LIGHT_COUNT; i++) {   /* a flame low in each hanging bowl, under its light */
+        const float *at = LIGHTS[i].position;
+        float low[3] = { at[0] - 0.05f, at[1] - 0.12f, at[2] - 0.05f }, high[3] = { at[0] + 0.05f, at[1] - 0.04f, at[2] + 0.05f };
+        add_box(s, low, high);
+    }
+    lantern->index_count = 36 * GLOWS;
     lantern->material = s->material_count++;
 
     for (u32 i = s->primitive_count - 3; i < s->primitive_count; i++)
@@ -886,6 +962,7 @@ int viewer_main(const char *scene_path, int screenshot, int validate) {
     create_targets();
     create_programs();
     v.random = 0x9E3779B9u;
+    render_light_shadows();
     create_indirect_lighting();
     v.features = SHADOWS | AMBIENT_OCCLUSION | INDIRECT | BLOOM | ANTI_ALIASING | FOG | REFLECTIONS;
     v.sun_elevation = 1.2f;
@@ -921,6 +998,19 @@ int viewer_main(const char *scene_path, int screenshot, int validate) {
                 render_frame((float)frame / 30.0f);
             }
             save_view(WITHOUT[i].path);
+        }
+        /* The arcade and the pool at dusk, lit by the fires and the lantern. */
+        v.features = SHADOWS | AMBIENT_OCCLUSION | INDIRECT | BLOOM | ANTI_ALIASING | FOG | REFLECTIONS;
+        v.sun_elevation = 0.03f;
+        update_sun();
+        static const struct { u32 view; const char *path; } DUSK[] = { { 8, "Scene View 9 At Dusk.png" }, { 1, "Scene View 2 At Dusk.png" }, { 6, "Scene View 7 At Dusk.png" } };
+        for (u32 i = 0; i < 3; i++) {
+            place_camera(&VIEWPOINTS[DUSK[i].view]);
+            for (u32 frame = 0; frame < (i == 0 ? 240u : 60u); frame++) {   /* the first lets the light probes catch up with the sunset */
+                v.exposure_adaptation = frame == 0 ? 1.0f : 0.1f;
+                render_frame((float)frame / 30.0f);
+            }
+            save_view(DUSK[i].path);
         }
     } else {
         window_open("Scratch Engine - Scene Viewer", v.width, v.height);
