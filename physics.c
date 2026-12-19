@@ -279,6 +279,13 @@ static u32 gather_triangles(const Bvh *bvh, const Pool *pool, const float low[3]
             for (u32 k = n->first; k < n->first + n->count && found < NEARBY_MAX; k++) {
                 const BvhTriangle *t = &bvh->triangles[k];
                 if ((t->material & 0x7FFFFFFFu) == pool->material) continue;
+                int apart = 0;   /* leaves are large: keep only triangles whose own bounds meet the box */
+                for (int i = 0; i < 3; i++) {
+                    float a = t->position[i], b = a + t->edge1[i], c = a + t->edge2[i];
+                    float least = a < b ? (a < c ? a : c) : (b < c ? b : c), most = a > b ? (a > c ? a : c) : (b > c ? b : c);
+                    if (most < low[i] || least > high[i]) apart = 1;
+                }
+                if (apart) continue;
                 float face[3];
                 cross(t->edge1, t->edge2, face);
                 float length = square_root(dot(face, face));

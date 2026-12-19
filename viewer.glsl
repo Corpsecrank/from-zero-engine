@@ -979,6 +979,12 @@ float box_entry(vec3 origin, vec3 inverse_direction, vec4 low, vec4 high, float 
     return entry <= exit ? entry : 1e30;
 }
 
+/* A ray usually needs about 50 steps, but one grazing along a floor or wall can need over a
+   thousand, and a wave of 64 rays runs as long as its slowest. Nearer children go first, so by
+   this budget the ray has almost always met its true hit already; it keeps the best so far. One
+   that found nothing by then reports UNKNOWN, never a miss, or indoor rays would see the sky. */
+const uint TRACE_STEPS = 480u, MISSED = 0xFFFFFFFFu, UNKNOWN = 0xFFFFFFFEu;
+
 /* Closest triangle along the ray, nearer child first, skipping boxes beyond the closest hit so far. */
 float trace(vec3 origin, vec3 direction, float limit, out uint hit) {
     vec3 safe = mix(direction, vec3(1e-8), lessThan(abs(direction), vec3(1e-8)));
@@ -988,7 +994,7 @@ float trace(vec3 origin, vec3 direction, float limit, out uint hit) {
     uint depth = 0u;
     uint node = 0u;
     hit = 0xFFFFFFFFu;
-    for (;;) {
+    for (uint steps = 0u; steps < TRACE_STEPS; steps++) {
         vec4 low = nodes[node * 2u], high = nodes[node * 2u + 1u];
         uint first = floatBitsToUint(low.w), count = floatBitsToUint(high.w);
         if (count > 0u) {
@@ -1024,6 +1030,8 @@ float trace(vec3 origin, vec3 direction, float limit, out uint hit) {
             node = stack[--depth];
         } while (stack_entry[depth] >= limit);
     }
+    if (hit == MISSED) hit = UNKNOWN;
+    return limit;
 }
 
 /* Light leaving a ray's hit, from its material's average colour: the sun, the local lights,
@@ -1064,7 +1072,8 @@ void main() {
     uint triangle;
     float distance = trace(origin, direction, 1e4, triangle);
     vec4 result = vec4(textureLod(sky, direction, 0.0).rgb, 1e4);
-    if (triangle != 0xFFFFFFFFu) {
+    if (triangle == UNKNOWN) result = vec4(0.0);   /* distance 0: the probe filters leave it out */
+    else if (triangle != MISSED) {
         uint material = floatBitsToUint(triangles[triangle * 3u].w);
         vec3 n = normalize(cross(triangles[triangle * 3u + 1u].xyz, triangles[triangle * 3u + 2u].xyz));
         bool back = dot(n, direction) > 0.0;
@@ -1104,7 +1113,7 @@ void main() {
     barrier();
     for (uint r = local; r < PROBE_RAYS; r += uint(TILE * TILE)) {
         rays[r] = imageLoad(ray_results, ivec2(r, slot));
-        directions[r] = ray_direction(r);
+        directions[r] = rays[r].a == 0.0 ? vec3(0.0) : ray_direction(r);   /* a ray that gave up weighs nothing */
         if (rays[r].a < 0.0) atomicAdd(backfaces, 1u);
     }
     barrier();
@@ -1427,8 +1436,12 @@ void main() {
     vec3 ray = normalize(mirror + tangent * spread.x + cross(mirror, tangent) * spread.y);
     uint triangle;
     float distance = trace(p + n * 0.01, ray, 100.0, triangle);
+    if (triangle == UNKNOWN) {   /* as if no ray was traced: the lighting falls back to the reflection cube */
+        imageStore(reflections, cell, vec4(0.0));
+        return;
+    }
     vec3 radiance = textureLod(sky, ray, 0.0).rgb;
-    if (triangle != 0xFFFFFFFFu) {
+    if (triangle != MISSED) {
         vec3 hit_normal = normalize(cross(triangles[triangle * 3u + 1u].xyz, triangles[triangle * 3u + 2u].xyz));
         if (dot(hit_normal, ray) > 0.0) hit_normal = -hit_normal;
         radiance = hit_light(p + ray * distance, hit_normal, floatBitsToUint(triangles[triangle * 3u].w), ray, enabled(INDIRECT),

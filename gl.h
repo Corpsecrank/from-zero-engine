@@ -9,6 +9,9 @@ typedef void (*DebugCallback)(u32 source, u32 type, u32 id, u32 severity, i32 le
 
 #define GL_FUNCTIONS(X) \
     X(const u8 *, GetString, (u32)) \
+    X(void, GenQueries, (i32, u32 *)) \
+    X(void, QueryCounter, (u32, u32)) \
+    X(void, GetQueryObjectui64v, (u32, u32, u64 *)) \
     X(void, DebugMessageCallback, (DebugCallback, const void *)) \
     X(void, Enable, (u32)) \
     X(void, Disable, (u32)) \
@@ -117,7 +120,7 @@ enum {
     GL_DEPTH_ATTACHMENT = 0x8D00, GL_FRAMEBUFFER = 0x8D40, GL_RENDERBUFFER = 0x8D41, GL_SYNC_GPU_COMMANDS_COMPLETE = 0x9117,
     GL_SHADER_STORAGE_BUFFER = 0x90D2, GL_COMPUTE_SHADER = 0x91B9, GL_DEBUG_OUTPUT = 0x92E0,
     GL_MAP_READ_BIT = 0x0001, GL_DEPTH_BUFFER_BIT = 0x0100, GL_COLOR_BUFFER_BIT = 0x4000,
-    GL_SHADER_STORAGE_BARRIER_BIT = 0x2000, GL_SHADER_IMAGE_ACCESS_BARRIER_BIT = 0x20, GL_TEXTURE_FETCH_BARRIER_BIT = 0x08,
+    GL_SHADER_STORAGE_BARRIER_BIT = 0x2000, GL_SHADER_IMAGE_ACCESS_BARRIER_BIT = 0x20, GL_TEXTURE_FETCH_BARRIER_BIT = 0x08, GL_TIMESTAMP = 0x8E28, GL_QUERY_RESULT = 0x8866,
     GL_RG16F = 0x822F, GL_POINTS = 0, GL_PROGRAM_POINT_SIZE = 0x8642, GL_FRAMEBUFFER_BARRIER_BIT = 0x400, GL_ALL_BARRIER_BITS = (i32)0xFFFFFFFF
 };
 

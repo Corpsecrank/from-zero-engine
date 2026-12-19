@@ -82,7 +82,7 @@ static struct {
     u32 anti_aliasing_program, bloom_down_program, bloom_up_program, exposure_program, final_program;
     u32 material_color_program, probe_trace_program, probe_irradiance_program, probe_distance_program;
     u32 bvh_buffers[2], material_colors, probe_states, ray_results, irradiance_atlas, distance_atlas;
-    u32 probe_total, probe_step, probes_updated, random;
+    u32 probe_total, probe_step, probes_updated, frames_since_sun, random;
     u32 shadow_map, sky_cube, specular_cube, albedo, normal, depth, occlusion, lit, history[2], lens, bloom[BLOOM_LEVELS], output;
     u32 shadow_target, gbuffer_target, occlusion_target, lit_target, history_target[2], bloom_target[BLOOM_LEVELS];
     u32 output_target, scratch_target, spray_target;
@@ -219,6 +219,42 @@ static void update_sun(void) {
 }
 
 /* ---------------------------------------------------------------- GPU resources */
+
+static void print_milliseconds(const char *label, double seconds) {
+    print(label);
+    print_number((u64)(seconds * 1000));
+    print(".");
+    u64 tenths = (u64)(seconds * 10000) % 10;
+    print_number(tenths);
+    print(" ms\n");
+}
+
+/* GPU time per pass, from timestamps written between them: on for the last frame of each screenshot view. */
+static struct { int on; u32 count, queries[32]; const char *labels[32]; } profile;
+
+static void mark(const char *label) {   /* the time since the previous mark goes to label */
+    if (!profile.on || profile.count == 32) return;
+    if (!profile.queries[0]) gl.GenQueries(32, profile.queries);
+    gl.QueryCounter(profile.queries[profile.count], GL_TIMESTAMP);
+    profile.labels[profile.count++] = label;
+}
+
+static void print_profile(void) {
+    u64 first = 0, previous = 0;
+    for (u32 i = 0; i < profile.count; i++) {
+        u64 time;
+        gl.GetQueryObjectui64v(profile.queries[i], GL_QUERY_RESULT, &time);
+        if (i == 0) first = time;
+        else if (time - previous >= 50000) {   /* passes under 0.05 ms are left out */
+            print("    "), print(profile.labels[i]), print(" ");
+            print_number((time - previous) / 1000000), print("."), print_number((time - previous) / 100000 % 10);
+            print_number((time - previous) / 10000 % 10), print(" ms\n");
+        }
+        previous = time;
+    }
+    print("    all passes "), print_number((previous - first) / 1000000), print("."), print_number((previous - first) / 100000 % 10), print(" ms\n");
+    profile.count = 0;
+}
 
 static int own_shaders;   /* --own-shaders: each stage through our compiler and back to GLSL, to check the compiler; 2 for --check-shaders */
 static u32 checked_stages;
@@ -474,7 +510,7 @@ static void create_indirect_lighting(void) {
     v.uniforms.probe_grid[3] = PROBE_SPACING;
     v.uniforms.probe_counts[3] = PROBE_TILES_PER_ROW;
     v.probe_total = v.uniforms.probe_counts[0] * v.uniforms.probe_counts[1] * v.uniforms.probe_counts[2];
-    v.probe_step = 16;   /* a sixteenth of the probes each frame */
+    v.probe_step = 16;   /* a sixteenth of the probes each frame; fewer once they settle (update_probes) */
     u32 rows = (v.probe_total + PROBE_TILES_PER_ROW - 1) / PROBE_TILES_PER_ROW;
     float *active = allocate_memory((u64)v.probe_total * 4);
     for (u32 i = 0; i < v.probe_total; i++) active[i] = 1;
@@ -609,6 +645,7 @@ static void render_sun_dependent(void) {   /* the sky, its reflections and the s
     gl.Disable(GL_POLYGON_OFFSET_FILL);
     gl.Disable(GL_DEPTH_TEST);
     v.sun_changed = 0;
+    v.frames_since_sun = 0;
     v.history_valid = 0;
     v.shadow_fresh = 1;
 }
@@ -734,6 +771,9 @@ static void throw_from_camera(void) {   /* F throws a ball where the camera look
 }
 
 static void update_probes(void) {
+    /* The scene stands still, so once the probes have caught up with the sun (about ten updates
+       each, at the 0.8 blend) they only need refreshing slowly; the cost stays even frame to frame. */
+    v.probe_step = v.frames_since_sun++ < 240 ? 16 : 64;
     u32 phase = v.frame_number % v.probe_step, count = (v.probe_total - phase + v.probe_step - 1) / v.probe_step;
     gl.UseProgram(v.probe_trace_program);
     bind(0, GL_TEXTURE_2D, v.shadow_map);
@@ -747,6 +787,7 @@ static void update_probes(void) {
     gl.Uniform1i(3, v.probes_fresh);
     gl.DispatchCompute(count * PROBE_RAYS / 64, 1, 1);
     gl.MemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+    mark("probe rays");
 
     u32 programs[2] = { v.probe_irradiance_program, v.probe_distance_program }, atlases[2] = { v.irradiance_atlas, v.distance_atlas };
     u32 formats[2] = { GL_RGBA16F, GL_RG16F };
@@ -758,6 +799,7 @@ static void update_probes(void) {
         gl.Uniform1ui(2, v.probe_step);
         gl.Uniform1i(3, v.probes_fresh);
         gl.DispatchCompute(count, 1, 1);
+        mark(i ? "probe distance" : "probe irradiance");
     }
     gl.MemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT);
     v.probes_fresh = 0;
@@ -871,11 +913,19 @@ static void render_frame(float seconds) {
     random_rotation(v.uniforms.ray_rotation);
     gl.BindBuffer(GL_UNIFORM_BUFFER, v.uniform_buffer);
     gl.BufferSubData(GL_UNIFORM_BUFFER, 0, sizeof v.uniforms, &v.uniforms);
+    mark("start");
+    double frame_cpu = now_seconds();
     if (v.sun_changed) render_sun_dependent();
+    mark("sun, sky and shadow map");
+    double cpu_start = now_seconds();
     simulate_bodies(seconds);
+    if (profile.on) print_milliseconds("    CPU physics ", now_seconds() - cpu_start);
     update_moving_shadows();
+    mark("moving shadows");
     if (v.features & INDIRECT) update_probes();
+    mark("light probes, the rest");
     simulate_water(seconds);
+    mark("water");
 
     gl.BindFramebuffer(GL_FRAMEBUFFER, v.gbuffer_target);
     gl.Viewport(0, 0, (i32)v.render_width, (i32)v.render_height);
@@ -889,11 +939,13 @@ static void render_frame(float seconds) {
     draw_scene(0);
     draw_bodies(v.ball_program, v.crate_program, v.uniforms.view_projection);
     gl.Disable(GL_DEPTH_TEST);
+    mark("g-buffer");
 
     gl.UseProgram(v.occlusion_program);
     bind(0, GL_TEXTURE_2D, v.depth);
     bind(1, GL_TEXTURE_2D, v.normal);
     fullscreen(v.occlusion_target, v.render_width, v.render_height);
+    mark("ambient occlusion");
 
     gl.UseProgram(v.fog_program);
     bind(0, GL_TEXTURE_2D, v.depth);
@@ -902,6 +954,7 @@ static void render_frame(float seconds) {
     bind(3, GL_TEXTURE_2D, v.distance_atlas);
     bind(4, GL_TEXTURE_CUBE_MAP_ARRAY, v.light_shadows);
     fullscreen(v.fog_target, v.render_width / 2, v.render_height / 2);
+    mark("fog");
 
     gl.UseProgram(v.reflection_program);
     bind(0, GL_TEXTURE_2D, v.shadow_map);
@@ -914,6 +967,7 @@ static void render_frame(float seconds) {
     gl.BindImageTexture(0, v.reflections, 0, 0, 0, GL_WRITE_ONLY, GL_RGBA16F);
     gl.DispatchCompute((v.render_width / 4 + 7) / 8, (v.render_height / 4 + 7) / 8, 1);
     gl.MemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
+    mark("ray-traced reflections");
 
     gl.UseProgram(v.lighting_program);
     bind(0, GL_TEXTURE_2D, v.albedo);
@@ -934,7 +988,9 @@ static void render_frame(float seconds) {
     gl.Uniform1i(0, v.history_valid);
     fullscreen(v.lit_target, v.render_width, v.render_height);
     gl.BindSampler(9, 0);
+    mark("lighting");
     draw_spray(current);
+    mark("spray and flames");
     u32 anti_aliasing_input = v.lit;
     if (v.features & LENS) {
         gl.UseProgram(v.depth_of_field_program);
@@ -944,6 +1000,7 @@ static void render_frame(float seconds) {
         fullscreen(v.focused_target, v.render_width, v.render_height);
         anti_aliasing_input = v.focused;
     }
+    mark("depth of field");
 
     gl.UseProgram(v.anti_aliasing_program);
     gl.Uniform1i(0, v.history_valid);
@@ -955,6 +1012,7 @@ static void render_frame(float seconds) {
     bind(3, GL_TEXTURE_2D, v.motion);
     fullscreen(v.history_target[current], v.width, v.height);
     v.history_valid = 1;
+    mark("anti-aliasing");
 
     gl.UseProgram(v.motion_blur_program);
     gl.Uniform4f(0, (float)v.width, (float)v.height, 1.0f / (float)v.width, 1.0f / (float)v.height);
@@ -962,6 +1020,7 @@ static void render_frame(float seconds) {
     bind(1, GL_TEXTURE_2D, v.depth);
     bind(2, GL_TEXTURE_2D, v.motion);
     fullscreen(v.lens_target, v.width, v.height);
+    mark("motion blur");
 
     gl.UseProgram(v.bloom_down_program);
     for (int i = 0; i < BLOOM_LEVELS; i++) {
@@ -977,6 +1036,7 @@ static void render_frame(float seconds) {
         fullscreen(v.bloom_target[i - 1], v.width >> i, v.height >> i);
     }
     gl.Disable(GL_BLEND);
+    mark("bloom");
 
     gl.UseProgram(v.exposure_program);
     gl.Uniform1f(0, v.exposure_adaptation);
@@ -988,6 +1048,8 @@ static void render_frame(float seconds) {
     bind(0, GL_TEXTURE_2D, v.lens);
     bind(1, GL_TEXTURE_2D, v.bloom[0]);
     fullscreen(v.output_target, v.width, v.height);
+    mark("exposure and final");
+    if (profile.on) print_milliseconds("    CPU to submit the frame ", now_seconds() - frame_cpu);
     v.frame_number++;
 }
 
@@ -1082,14 +1144,6 @@ static void save_view(const char *path) {
     release_memory(rgb, (u64)v.width * v.height * 4);
 }
 
-static void print_milliseconds(const char *label, double seconds) {
-    print(label);
-    print_number((u64)(seconds * 1000));
-    print(".");
-    u64 tenths = (u64)(seconds * 10000) % 10;
-    print_number(tenths);
-    print(" ms\n");
-}
 
 /* ---------------------------------------------------------------- the pool */
 
@@ -1238,8 +1292,8 @@ int viewer_main(const char *scene_path, int screenshot, int validate, int own) {
             float still[3] = { 0.3f * (float)(i % 3) - 0.3f, 0, 0.2f };
             throw_ball(DROPS[i], still);
         }
-        /* two crates side by side by the pool with a third dropped on them, and one into the water */
-        static const float CRATES[4][3] = { { 0.2f, 0.4f, 1.3f }, { 0.2f, 0.4f, 1.75f }, { 0.25f, 1.6f, 1.52f }, { -1.2f, 1.8f, -0.3f } };
+        /* two crates side by side past the pool's end, clear of the plant pots, with a third dropped on them, and one into the water */
+        static const float CRATES[4][3] = { { 2.3f, 0.4f, -0.5f }, { 2.3f, 0.4f, -0.05f }, { 2.35f, 1.6f, -0.28f }, { -1.2f, 1.8f, -0.3f } };
         for (int i = 0; i < 4; i++) {
             float none[3] = { 0, 0, 0 }, tip[3] = { 0, 0, i == 3 ? 2.0f : 0 };
             throw_crate(CRATES[i], none, tip);
@@ -1250,9 +1304,9 @@ int viewer_main(const char *scene_path, int screenshot, int validate, int own) {
             u32 frames = i == 0 ? 400 : 60;   /* the first view also lets the light probes settle */
             for (u32 frame = 0; frame < frames; frame++) {   /* let anti-aliasing and exposure settle */
                 v.exposure_adaptation = frame == 0 ? 1.0f : 0.1f;
-                if (frame == frames - 1) gl.Finish(), frame_start = now_seconds();
+                if (frame == frames - 1) gl.Finish(), frame_start = now_seconds(), profile.on = 1;
                 render_frame((float)frame / 30.0f);
-                if (frame == frames - 1) gl.Finish(), print_milliseconds("GPU frame time: ", now_seconds() - frame_start);
+                if (frame == frames - 1) gl.Finish(), print_milliseconds("GPU frame time: ", now_seconds() - frame_start), print_profile(), profile.on = 0;
             }
             char path[64];
             append_text(append_number(append_text(path, "Scene View "), i + 1), ".png");
