@@ -21,6 +21,7 @@ __asm__(".section .rodata\n.global viewer_glsl\n.hidden viewer_glsl\nviewer_glsl
 #define FAR 200.0f
 #define SPOUT_DROPLETS 3000     /* matches viewer.glsl */
 #define SPRAY_DROPLETS 6000     /* the first SPOUT_DROPLETS leave the spout, the rest splash */
+#define FOAM_BUBBLES 4000       /* matches viewer.glsl */
 #define WAVE_WIDTH 512          /* the pool's wave grid; matches WAVE_CELLS in viewer.glsl */
 #define WAVE_HEIGHT 163
 #define WAVE_STEP (1.0f / 240.0f)
@@ -558,7 +559,8 @@ static void draw_spray(u32 current) {
     bind(3, GL_TEXTURE_2D, v.distance_atlas);
     bind(4, GL_TEXTURE_CUBE_MAP, v.specular_cube);
     bind(5, GL_TEXTURE_2D, v.fog);
-    gl.DrawArraysInstanced(GL_TRIANGLES, 0, 6, SPRAY_DROPLETS);   /* each a streak of two triangles */
+    bind(6, GL_TEXTURE_2D, v.wave[v.wave_current]);
+    gl.DrawArraysInstanced(GL_TRIANGLES, 0, 6, SPRAY_DROPLETS + FOAM_BUBBLES);   /* drops and bubbles, two triangles each */
     gl.Disable(GL_BLEND);
     gl.DepthMask(1);
     gl.Disable(GL_DEPTH_TEST);

@@ -39,6 +39,7 @@ const vec3 LAMP = vec3(-0.5, 1.08, 0.49);   /* centre of the lantern add_pool pu
 const vec3 LAMP_INTENSITY = vec3(1.0, 0.62, 0.3) * 3.0;   /* warm, like a candle or old bulb; irradiance at 1 m */
 const uint SPOUT_DROPLETS = 3000u;   /* instances past these are splash; SPOUT_DROPLETS in viewer.c */
 const uint SPRAY_SPLASH = 3000u;     /* splash drops; SPRAY_DROPLETS - SPOUT_DROPLETS in viewer.c */
+const uint FOAM_BUBBLES = 4000u;     /* drawn after the drops; FOAM_BUBBLES in viewer.c */
 const vec2 WAVE_ORIGIN = vec2(-2.48, -0.88), WAVE_SIZE = vec2(3.96, 1.26);   /* the pool's inside, as add_pool builds it */
 const ivec2 WAVE_CELLS = ivec2(512, 163);   /* WAVE_WIDTH, WAVE_HEIGHT in viewer.c: about 7.7 mm a cell */
 const float WAVE_STEP = 1.0 / 240.0;        /* WAVE_STEP in viewer.c */
@@ -235,6 +236,18 @@ vec3 sample_probes(sampler2D irradiance_atlas, sampler2D distance_atlas, vec3 p,
     return total > 1e-5 ? sum / total : vec3(0.0);
 }
 
+float lattice_noise(vec2 p) {   /* smooth value noise in 0..1 */
+    vec2 cell = floor(p), f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    vec4 corners = fract(sin(vec4(dot(cell, vec2(127.1, 311.7)), dot(cell + vec2(1, 0), vec2(127.1, 311.7)),
+                                  dot(cell + vec2(0, 1), vec2(127.1, 311.7)), dot(cell + vec2(1, 1), vec2(127.1, 311.7)))) * 43758.5453);
+    return mix(mix(corners.x, corners.y, f.x), mix(corners.z, corners.w, f.x), f.y);
+}
+
+float fractal_noise(vec2 p) {   /* three octaves, still in 0..1 */
+    return (lattice_noise(p) * 4.0 + lattice_noise(p * 2.03 + 17.0) * 2.0 + lattice_noise(p * 4.01 + 31.0)) / 7.0;
+}
+
 float luminance(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 
 /* Light from the lantern reaching p: inverse square, faded to nothing by 6 m (Karis 2013).
@@ -273,6 +286,44 @@ out vec2 corner;
 out vec3 facing, across;
 out float thinness;   /* how much of a pixel the drop really covers, once widened to one */
 out float aerated;    /* how much air a drop carries: it scatters light and reads white */
+out vec4 bubble;      /* a foam bubble's centre and radius; radius 0 for a drop */
+layout(binding = 6) uniform sampler2D wave_state;
+
+/* A bubble the splashing leaves on the water: it swells, rides the waves, is jostled and carried
+   outward, then bursts. Each one is reborn somewhere new in the landing ring when it does. */
+void foam_bubble(uint index, const vec2 corner) {
+    float life = mix(0.35, 1.6, random(index, 0u)), clock = camera.w + random(index, 1u) * life;
+    float age = mod(clock, life);
+    uint seed = scramble(index * 7919u + uint(clock / life));   /* this lifetime's own dice */
+    vec3 throw_velocity;
+    float flight;
+    spout_throw(seed % SPOUT_DROPLETS, throw_velocity, flight);
+    float spread = random(seed, 1u) * 2.0 * PI, from_landing = sqrt(random(seed, 2u)) * 0.035;
+    vec2 p = SPOUT.xz + throw_velocity.xz * flight + vec2(cos(spread), sin(spread)) * from_landing;
+    vec2 outward = normalize(p - SPOUT.xz);
+    float jostle = random(seed, 3u) * 20.0;
+    p += outward * 0.08 * age + vec2(sin(camera.w * 23.0 + jostle), cos(camera.w * 19.0 + jostle * 1.3)) * 0.0025;
+    vec2 at = (p - WAVE_ORIGIN) / WAVE_SIZE, texel = 1.0 / vec2(WAVE_CELLS);
+    float height = textureLod(wave_state, at, 0.0).r;
+    vec2 slope = vec2(textureLod(wave_state, at + vec2(texel.x, 0.0), 0.0).r - textureLod(wave_state, at - vec2(texel.x, 0.0), 0.0).r,
+                      textureLod(wave_state, at + vec2(0.0, texel.y), 0.0).r - textureLod(wave_state, at - vec2(0.0, texel.y), 0.0).r);
+    p -= slope * 0.6;   /* slides off the waves' crests */
+
+    float size = mix(0.002, 0.008, pow(random(seed, 0u), 2.0));   /* many small, a few large */
+    float burst = smoothstep(life - 0.05, life, age);
+    float radius = size * smoothstep(0.0, 0.12, age) * (1.0 + burst * 0.35);   /* swells, and stretches as it bursts */
+    vec3 centre = vec3(p.x, WATER_LEVEL + max(height, 0.0) + radius * 0.3, p.y);   /* floats high; the drawn water stays flat, so it rides the crests only */
+    facing = normalize(camera.xyz - centre);
+    across = normalize(cross(vec3(0.0, 1.0, 0.0), facing));
+    vec3 up = cross(facing, across);
+    vec4 clip_centre = view_projection * vec4(centre, 1.0), clip_side = view_projection * vec4(centre + across * radius, 1.0);
+    float pixels = length((clip_side.xy / clip_side.w - clip_centre.xy / clip_centre.w) * resolution.xy * 0.5);
+    thinness = min(pixels / 0.7, 1.0) * (1.0 - burst);
+    bubble = vec4(centre, radius);
+    aerated = 0.0;
+    world_position = centre + (across * corner.x + up * corner.y) * radius / max(min(pixels / 0.7, 1.0), 1e-3);
+    gl_Position = radius > 0.0 ? view_projection * vec4(world_position, 1.0) : vec4(0.0, 0.0, 2.0, 1.0);
+}
 
 /* What a landing throws back up. At our drops' Froude number (about 345) and Weber number
    (about 1700) the regime is "crown and thick jet" (Murphy et al. 2015): a crown sheet rises
@@ -284,6 +335,13 @@ const float CRATER_RADIUS = 0.012, CROWN_DELAY = 0.008, JET_DELAY = 0.05;
 
 void main() {
     uint droplet = uint(gl_InstanceID);
+    const vec2 CORNERS[6] = vec2[6](vec2(-1, -1), vec2(1, -1), vec2(1, 1), vec2(-1, -1), vec2(1, 1), vec2(-1, 1));
+    corner = CORNERS[gl_VertexID];
+    if (droplet >= SPOUT_DROPLETS + SPRAY_SPLASH) {
+        foam_bubble(droplet - SPOUT_DROPLETS - SPRAY_SPLASH, corner);
+        return;
+    }
+    bubble = vec4(0.0);
     float g = GRAVITY, t;
     vec3 start, velocity0, flight_velocity;
     float flight, radius;
@@ -322,8 +380,6 @@ void main() {
     }
     vec3 velocity = velocity0 + vec3(0.0, -g * t, 0.0);
 
-    const vec2 CORNERS[6] = vec2[6](vec2(-1, -1), vec2(1, -1), vec2(1, 1), vec2(-1, -1), vec2(1, 1), vec2(-1, 1));
-    corner = CORNERS[gl_VertexID];
     facing = normalize(camera.xyz - centre);
     vec3 along = velocity - facing * dot(velocity, facing);   /* velocity as seen from the camera */
     float speed = length(along);
@@ -350,18 +406,32 @@ layout(binding = 3) uniform sampler2D distance_atlas;
 layout(binding = 4) uniform samplerCube sky_specular;
 layout(binding = 5) uniform sampler2D fog_map;
 layout(location = 0) uniform int previous_valid;
+const float SPECULAR_LEVELS = 6.0;
 in vec3 world_position;
 in vec2 corner;
 in vec3 facing, across;
 in float thinness;
 in float aerated;
+in vec4 bubble;
 out vec4 color;
 void main() {
     float edge = dot(corner, corner);
-    if (edge > 1.0) discard;   /* a rounded streak */
+    if (edge > 1.0) discard;   /* a rounded streak, or a bubble's outline */
     vec3 n = normalize(facing * sqrt(1.0 - corner.x * corner.x) + across * corner.x);   /* curved across, like a falling drop */
     vec3 view = normalize(camera.xyz - world_position);
     float nv = max(dot(n, view), 0.0), reflectance = 0.02 + 0.98 * pow(1.0 - nv, 5.0);   /* water's Fresnel */
+    vec3 film = vec3(1.0);
+    if (bubble.w > 0.0) {   /* a dome of thin film: seen through, it reflects at its rim */
+        n = facing * sqrt(1.0 - edge) + across * corner.x + cross(facing, across) * corner.y;
+        if (bubble.y + n.y * bubble.w < bubble.y - 0.0003) discard;   /* the half under the water */
+        nv = max(dot(n, view), 0.0);
+        float face = 0.02 + 0.98 * pow(1.0 - nv, 5.0);
+        reflectance = min(2.0 * face / (1.0 + face) * 2.0, 1.0);   /* two faces to the film, near and far side */
+        /* Light reflected off the film's two faces interferes: colours that shift with its
+           thickness and the viewing angle, as on a soap bubble. */
+        float thickness = 0.4 + 0.6 * fractal_noise(corner * 1.5 + bubble.xz * 300.0 + camera.w * 0.7);
+        film = 0.7 + 0.3 * cos(2.0 * PI * (thickness * 2.2 / max(nv, 0.25)) + vec3(0.0, 2.1, 4.2));
+    }
 
     vec3 bent = refract(-view, n, 1.0 / 1.33), behind = vec3(0.0);
     vec4 previous = previous_view_projection * vec4(world_position + bent * 0.4, 1.0);   /* ponytail: the scene assumed 0.4 m behind */
@@ -370,24 +440,32 @@ void main() {
     vec3 mirror = reflect(-view, n);
     vec3 reflected = enabled(INDIRECT) ? sample_probes(irradiance_atlas, distance_atlas, world_position, mirror, view)
                                        : textureLod(sky_specular, mirror, 2.0).rgb;
+    if (bubble.w > 0.0 && enabled(INDIRECT)) {   /* a smooth film mirrors the sky, dimmed by how much sky this spot sees, as the lighting does */
+        vec3 open_sky = textureLod(sky_specular, vec3(0.0, 1.0, 0.0), SPECULAR_LEVELS - 1.0).rgb;
+        float seen = clamp(luminance(sample_probes(irradiance_atlas, distance_atlas, world_position, vec3(0.0, 1.0, 0.0), view)) / max(luminance(open_sky), 1e-4), 0.0, 1.0);
+        reflected = max(reflected, textureLod(sky_specular, mirror, 1.0).rgb * seen);
+    }
     vec4 s = shadow_matrix * vec4(world_position, 1.0);
     float lit = enabled(SHADOWS) ? texture(shadow_map, vec3(s.xy, s.z - 0.0005)) : 1.0;
     vec3 h = normalize(view + sun.xyz);
     float a = 0.08 * 0.08, nl = max(dot(n, sun.xyz), 0.0);
     float glint = ggx_distribution(a * a, max(dot(n, h), 0.0)) * smith_visibility(a, nv, nl) * nl;
-    vec3 own = reflected * reflectance + sunlight() * lit * min(glint * 0.02, 20.0);   /* 0.02: water's Fresnel at the glint */
+    vec3 own = reflected * reflectance * film + sunlight() * lit * min(glint * (bubble.w > 0.0 ? 0.04 : 0.02), 20.0);   /* 0.02: water's Fresnel at the glint */
     vec3 toward_lamp, lamp = lamp_light(world_position, toward_lamp);
     vec3 lamp_half = normalize(view + toward_lamp);
     float lamp_nl = max(dot(n, toward_lamp), 0.0);
     own += lamp * min(ggx_distribution(a * a, max(dot(n, lamp_half), 0.0)) * smith_visibility(a, nv, lamp_nl) * lamp_nl * 0.02, 20.0);
-    /* air churned into the water scatters a little light of its own */
-    own += 0.02 * (enabled(INDIRECT) ? sample_probes(irradiance_atlas, distance_atlas, world_position, view, view) : vec3(0.1))
+    /* air churned into a drop scatters a little light of its own; a bubble's film does not */
+    if (bubble.w == 0.0) own += 0.02 * (enabled(INDIRECT) ? sample_probes(irradiance_atlas, distance_atlas, world_position, view, view) : vec3(0.1))
          + 0.004 * sunlight() * lit + 0.02 * lamp;
     own *= 1.0 + aerated * 3.0;
+    if (bubble.w > 0.0) own += reflected * 0.5 * edge * edge;   /* a little milky, brightest at the rim where the film is seen edge-on */
     own *= textureLod(fog_map, gl_FragCoord.xy * resolution.zw, 0.0).a;
 
-    float coverage = (1.0 - smoothstep(0.5, 1.0, edge)) * mix(0.6, 0.85, aerated) * thinness;
-    if (previous_valid == 0) color = vec4(own * coverage, 0.0);   /* nothing to see through yet: add the light alone */
+    float coverage = (bubble.w > 0.0 ? 1.0 - smoothstep(0.9, 1.0, edge) : (1.0 - smoothstep(0.5, 1.0, edge)) * mix(0.6, 0.85, aerated)) * thinness;
+    /* Bubbles sit still long enough that last frame's image already holds them; seen through,
+       they would feed on themselves. The film lets the scene through, dimmed by what it reflects. */
+    if (previous_valid == 0 || bubble.w > 0.0) color = vec4(own * coverage, reflectance * coverage * (bubble.w > 0.0 ? 1.0 : 0.0));
     else color = vec4((behind * (1.0 - reflectance) + own) * coverage, coverage);   /* premultiplied */
 }
 #endif
@@ -456,18 +534,6 @@ vec3 water_normal(vec2 p, float time) {
     return normalize(vec3(-slope.x, 1.0, -slope.y));
 }
 
-float lattice_noise(vec2 p) {   /* smooth value noise in 0..1 */
-    vec2 cell = floor(p), f = fract(p);
-    f = f * f * (3.0 - 2.0 * f);
-    vec4 corners = fract(sin(vec4(dot(cell, vec2(127.1, 311.7)), dot(cell + vec2(1, 0), vec2(127.1, 311.7)),
-                                  dot(cell + vec2(0, 1), vec2(127.1, 311.7)), dot(cell + vec2(1, 1), vec2(127.1, 311.7)))) * 43758.5453);
-    return mix(mix(corners.x, corners.y, f.x), mix(corners.z, corners.w, f.x), f.y);
-}
-
-float fractal_noise(vec2 p) {   /* three octaves, still in 0..1 */
-    return (lattice_noise(p) * 4.0 + lattice_noise(p * 2.03 + 17.0) * 2.0 + lattice_noise(p * 4.01 + 31.0)) / 7.0;
-}
-
 /* Distance to the nearest of a scatter of points, one per cell, and the way to it (Worley 1996):
    cells of foam bubbles. */
 vec3 nearest_bubble(vec2 p) {
@@ -489,12 +555,12 @@ vec3 nearest_bubble(vec2 p) {
 vec3 foam_on(vec2 p, float time, float air) {
     vec2 from_spout = p - SPOUT.xz;
     vec2 flow = from_spout / max(length(from_spout), 1e-3) * 0.06 * exp(-length(from_spout) / 0.5);   /* as WAVE_COMPUTE drifts the air */
-    float amount = clamp(air * 0.35, 0.0, 0.6), cover = 0.0;
+    float amount = clamp(air * 0.8, 0.0, 0.45), cover = 0.0;
     vec2 slope = vec2(0.0);
     for (int i = 0; i < 2; i++) {
         float phase = fract(time * 0.5 + float(i) * 0.5), weight = 1.0 - abs(phase * 2.0 - 1.0);
         vec2 q = p - flow * phase * 2.0 + float(i) * 3.7;
-        float churn = 0.6 * fractal_noise(q * 26.0) + 0.4 * fractal_noise(q * 55.0 + time * 0.2);
+        float churn = 0.6 * fractal_noise(q * 26.0) + 0.4 * fractal_noise(q * 55.0 + time * 1.5);
         float clump = smoothstep(1.0 - amount, 1.12 - amount, churn);
         vec3 bubble = nearest_bubble(q * 160.0);   /* bubbles a few millimetres across */
         float dome = sqrt(max(1.0 - bubble.z * bubble.z * 1.6, 0.0));
@@ -1197,11 +1263,12 @@ void main() {
     float velocity = here.r - here.g, velocity_around = around.x - around.y;
     velocity += VISCOUS_MIX * (velocity_around - 4.0 * velocity);
     float height = here.r + velocity * 0.998 + courant * courant * (around.x - 4.0 * here.r);
+    height -= here.r * 0.0005;   /* settles back to the pool's level over some seconds, whatever rounding adds */
     /* air drifts outward from the fountain with the water it pushes, and rises out over a couple of seconds */
     vec2 from_spout = p - SPOUT.xz;
     float r = length(from_spout);
     vec2 drift = from_spout / max(r, 1e-3) * 0.06 * exp(-r / 0.5);
-    float air = texture(previous_state, (p - drift * WAVE_STEP - WAVE_ORIGIN) / WAVE_SIZE).b * exp(-WAVE_STEP / 2.0);
+    float air = texture(previous_state, (p - drift * WAVE_STEP - WAVE_ORIGIN) / WAVE_SIZE).b * exp(-WAVE_STEP / 0.6);
     if (all(greaterThan(p, vec2(-0.6, -0.4))) && all(lessThan(p, vec2(-0.4, -0.1)))) height = 0.0, air = 0.0;   /* the plinth */
     imageStore(next_state, cell, vec4(height, here.r, air, 0.0));
 }
@@ -1227,7 +1294,8 @@ out vec4 push;
 const float CRATER_DEPTH = 0.004;   /* metres at the centre, spread over a few cells */
 void main() {
     vec2 d = gl_PointCoord * 2.0 - 1.0;
-    float w = exp(-3.0 * dot(d, d));
-    push = vec4(-CRATER_DEPTH * w, 0.0, 0.3 * w, 0.0);   /* a crater, and air driven into the water */
+    float r2 = dot(d, d), w = exp(-3.0 * r2);
+    /* a crater with the water it pushed aside heaped round its rim: no water made or lost */
+    push = vec4(-CRATER_DEPTH * (1.0 - 3.0 * r2) * w, 0.0, 0.3 * w, 0.0);   /* and air driven into the water */
 }
 #endif
