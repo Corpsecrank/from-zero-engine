@@ -56,19 +56,25 @@ void window_open(const char *title) {
 int window_wait(void) { return 0; }
 void window_present(const u32 *pixels) { (void)pixels; }
 
-/* Split the command line on spaces, dropping quotes. ponytail: arguments containing spaces are not supported */
+/* Split the command line on spaces outside double quotes; the quotes themselves are dropped. */
 void start(void) {
     static char line[1024];
     static char *arguments[32];
-    int count = 0;
+    int count = 0, quoted = 0, in_argument = 0;
     const char *command = GetCommandLineA();
-    u64 i = 0;
-    for (; command[i] && i < sizeof line - 1; i++) line[i] = command[i] == '"' ? ' ' : command[i];
-    line[i] = 0;
-    for (char *cursor = line; *cursor && count < 32;) {
-        while (*cursor == ' ') *cursor++ = 0;
-        if (*cursor) arguments[count++] = cursor;
-        while (*cursor && *cursor != ' ') cursor++;
+    char *out = line;
+    for (; *command && out < line + sizeof line - 1 && count < 32; command++) {
+        if (*command == '"') {
+            quoted = !quoted;
+        } else if (*command == ' ' && !quoted) {
+            if (in_argument) *out++ = 0;
+            in_argument = 0;
+        } else {
+            if (!in_argument) arguments[count++] = out;
+            in_argument = 1;
+            *out++ = *command;
+        }
     }
+    *out = 0;
     exit_program(engine_main(count, arguments));
 }

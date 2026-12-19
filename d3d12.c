@@ -39,7 +39,7 @@ typedef struct { u32 type, count, flags, node_mask; } HeapDescription;
 typedef struct { u32 type, cpu_page, memory_pool, creation_nodes, visible_nodes; } HeapProperties;
 typedef struct { u32 dimension; u64 alignment, width; u32 height; u16 depth, mip_levels; u32 format, sample_count, sample_quality, layout, flags; } ResourceDescription;
 typedef struct { u32 format; float values[4]; } ClearValue;
-typedef struct { u32 type; union { struct { u32 shader_register, space, count; } constants; struct { u32 shader_register, space; } descriptor; u8 table[16]; }; u32 visibility; } RootParameter;
+typedef struct { u32 type; union { struct { u32 shader_register, space, count; } constants; struct { u32 shader_register, space; } descriptor; struct { u32 count; const void *ranges; } table; }; u32 visibility; } RootParameter;
 typedef struct { u32 parameter_count; const RootParameter *parameters; u32 sampler_count; const void *samplers; u32 flags; } RootSignatureDescription;
 typedef struct { const void *code; u64 size; } Bytecode;
 typedef struct { u32 blend, logic, source, destination, operation, source_alpha, destination_alpha, alpha_operation, logic_op; u8 write_mask; } TargetBlend;

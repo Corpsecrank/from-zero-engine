@@ -35,7 +35,7 @@ levels of the reference.
 | Software | yes | yes | not applicable (it is the reference) |
 | Vulkan   | yes | yes, RX 580 | Khronos validation layer: 0 messages |
 | OpenGL   | yes | yes, RX 580 | GL debug context: 0 messages |
-| DX12     | needs `lld` (`sudo apt install lld`), then `./build.sh windows` | under Wine | D3D12 debug layer exists only on Windows |
+| DX12     | `./build.sh windows` (needs `lld`) | under Wine: image matches (99.67%) | D3D12 debug layer exists only on Windows: unvalidated |
 | Metal    | compiles only (`./build.sh macos`) | needs a Mac | run with `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1` |
 
 ## Files
