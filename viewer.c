@@ -1,7 +1,8 @@
 /* The scene viewer: a deferred, physically based OpenGL renderer for glTF
    scenes. Each frame: sun shadow map (only when the sun moves), G-buffer,
-   ambient occlusion, lighting, temporal anti-aliasing, bloom, auto exposure
-   and tone mapping. The shaders are in viewer.glsl, built into the program. */
+   light probe update (rays traced through a BVH on the GPU), ambient
+   occlusion, lighting, temporal anti-aliasing, bloom, auto exposure and tone
+   mapping. The shaders are in viewer.glsl, built into the program. */
 
 #include "scene.h"
 #include "gl.h"
@@ -13,6 +14,9 @@ __asm__(".section .rodata\n.global viewer_glsl\n.hidden viewer_glsl\nviewer_glsl
 #define SKY_SIZE 128
 #define SPECULAR_LEVELS 6
 #define BLOOM_LEVELS 6
+#define PROBE_SPACING 1.5f
+#define PROBE_RAYS 128          /* matches viewer.glsl */
+#define PROBE_TILES_PER_ROW 128
 #define NEAR 0.05f
 #define FAR 200.0f
 
@@ -22,6 +26,8 @@ typedef struct {   /* matches FrameUniforms in viewer.glsl (std140) */
     float view_projection[16], inverse_view_projection[16], previous_view_projection[16], shadow_matrix[16];
     float camera[4], sun[4], resolution[4];
     u32 options[4];
+    float ray_rotation[16], probe_grid[4];
+    u32 probe_counts[4];
 } FrameUniforms;
 
 static struct {
@@ -31,12 +37,15 @@ static struct {
     u32 *image_textures, white_texture, flat_normal_texture;
     u32 shadow_program, gbuffer_program, sky_program, specular_program, occlusion_program, lighting_program;
     u32 anti_aliasing_program, bloom_down_program, bloom_up_program, exposure_program, final_program;
+    u32 material_color_program, probe_trace_program, probe_irradiance_program, probe_distance_program;
+    u32 bvh_buffers[2], material_colors, probe_states, ray_results, irradiance_atlas, distance_atlas;
+    u32 probe_total, probe_step, probes_updated, random;
     u32 shadow_map, sky_cube, specular_cube, albedo, normal, depth, occlusion, lit, history[2], bloom[BLOOM_LEVELS], output;
     u32 shadow_target, gbuffer_target, occlusion_target, lit_target, history_target[2], bloom_target[BLOOM_LEVELS];
     u32 output_target, scratch_target;
     FrameUniforms uniforms;
     float camera[3], yaw, pitch, sun_elevation, sun_azimuth, unjittered[16], exposure_adaptation;
-    int sun_changed, history_valid;
+    int sun_changed, history_valid, probes_fresh;
 } v;
 
 /* ---------------------------------------------------------------- matrices */
@@ -292,6 +301,86 @@ static void create_targets(void) {
     gl.BindBuffer(GL_PIXEL_PACK_BUFFER, 0);
 }
 
+static u32 storage_buffer(u32 binding, u64 size, const void *data) {
+    u32 buffer;
+    gl.GenBuffers(1, &buffer);
+    gl.BindBuffer(GL_SHADER_STORAGE_BUFFER, buffer);
+    gl.BufferData(GL_SHADER_STORAGE_BUFFER, (i64)size, data, GL_STATIC_DRAW);
+    gl.BindBufferBase(GL_SHADER_STORAGE_BUFFER, binding, buffer);
+    return buffer;
+}
+
+/* The BVH for ray tracing, each material's average colour for shading ray hits, and the probe grid. */
+static void create_indirect_lighting(void) {
+    Scene *s = &v.scene;
+    u8 *skip = allocate_memory(s->primitive_count);
+    for (u32 i = 0; i < s->primitive_count; i++) skip[i] = (u8)s->materials[s->primitives[i].material].alpha_mask;   /* leaves and cut-outs let light through */
+    Bvh bvh;
+    double start = now_seconds();
+    build_bvh(s, skip, &bvh);
+    print("BVH: ");
+    print_number(bvh.node_count);
+    print(" nodes over ");
+    print_number(bvh.triangle_count);
+    print(" triangles, built in ");
+    print_number((u64)((now_seconds() - start) * 1000));
+    print(" ms\n");
+    v.bvh_buffers[0] = storage_buffer(2, (u64)bvh.node_count * sizeof(BvhNode), bvh.nodes);
+    v.bvh_buffers[1] = storage_buffer(3, (u64)bvh.triangle_count * sizeof(BvhTriangle), bvh.triangles);
+    release_memory(bvh.nodes, (u64)bvh.triangle_count * 2 * sizeof(BvhNode));
+    release_memory(bvh.triangles, (u64)bvh.triangle_count * sizeof(BvhTriangle));
+    release_memory(skip, s->primitive_count);
+
+    v.material_colors = storage_buffer(4, (u64)s->material_count * 16, 0);
+    gl.UseProgram(v.material_color_program);
+    for (u32 i = 0; i < s->material_count; i++) {
+        const Material *m = &s->materials[i];
+        bind(0, GL_TEXTURE_2D, m->base_color >= 0 ? v.image_textures[m->base_color] : v.white_texture);
+        gl.Uniform1ui(0, i);
+        gl.Uniform4f(1, m->base_color_factor[0], m->base_color_factor[1], m->base_color_factor[2], m->base_color_factor[3]);
+        gl.DispatchCompute(1, 1, 1);
+    }
+    gl.MemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+
+    for (int axis = 0; axis < 3; axis++) {
+        v.uniforms.probe_grid[axis] = s->bounds_min[axis];
+        v.uniforms.probe_counts[axis] = (u32)((s->bounds_max[axis] - s->bounds_min[axis]) / PROBE_SPACING) + 2;
+    }
+    v.uniforms.probe_grid[3] = PROBE_SPACING;
+    v.uniforms.probe_counts[3] = PROBE_TILES_PER_ROW;
+    v.probe_total = v.uniforms.probe_counts[0] * v.uniforms.probe_counts[1] * v.uniforms.probe_counts[2];
+    v.probe_step = 8;   /* an eighth of the probes each frame */
+    u32 rows = (v.probe_total + PROBE_TILES_PER_ROW - 1) / PROBE_TILES_PER_ROW;
+    float *active = allocate_memory((u64)v.probe_total * 4);
+    for (u32 i = 0; i < v.probe_total; i++) active[i] = 1;
+    v.probe_states = storage_buffer(5, (u64)v.probe_total * 4, active);
+    release_memory(active, (u64)v.probe_total * 4);
+    v.ray_results = texture(GL_TEXTURE_2D, GL_RGBA16F, PROBE_RAYS, (v.probe_total + v.probe_step - 1) / v.probe_step, 1, GL_NEAREST);
+    v.irradiance_atlas = texture(GL_TEXTURE_2D, GL_RGBA16F, PROBE_TILES_PER_ROW * 8, rows * 8, 1, GL_LINEAR);
+    v.distance_atlas = texture(GL_TEXTURE_2D, GL_RG16F, PROBE_TILES_PER_ROW * 16, rows * 16, 1, GL_LINEAR);
+    v.probes_fresh = 1;
+    print_number(v.probe_total);
+    print(" light probes\n");
+}
+
+static float random_unit(void) {   /* xorshift */
+    v.random ^= v.random << 13;
+    v.random ^= v.random >> 17;
+    v.random ^= v.random << 5;
+    return (float)(v.random >> 8) / 16777216.0f;
+}
+
+static void random_rotation(float out[16]) {   /* a uniformly random rotation, from a random unit quaternion (Shoemake) */
+    float u1 = random_unit(), u2 = random_unit() * 6.2831853f, u3 = random_unit() * 6.2831853f;
+    float a = square_root(1 - u1), b = square_root(u1);
+    float x = a * sine(u2), y = a * cosine(u2), z = b * sine(u3), w = b * cosine(u3);
+    float m[16] = { 1 - 2 * (y * y + z * z), 2 * (x * y + z * w), 2 * (x * z - y * w), 0,
+                    2 * (x * y - z * w), 1 - 2 * (x * x + z * z), 2 * (y * z + x * w), 0,
+                    2 * (x * z + y * w), 2 * (y * z - x * w), 1 - 2 * (x * x + y * y), 0,
+                    0, 0, 0, 1 };
+    memcpy(out, m, sizeof m);
+}
+
 static void create_programs(void) {
     v.shadow_program = program("SCENE_VERTEX", "SHADOW_FRAGMENT");
     v.gbuffer_program = program("SCENE_VERTEX", "GBUFFER_FRAGMENT");
@@ -304,6 +393,10 @@ static void create_programs(void) {
     v.bloom_up_program = program("FULLSCREEN_VERTEX", "BLOOM_UP_FRAGMENT");
     v.exposure_program = program("EXPOSURE_COMPUTE", 0);
     v.final_program = program("FULLSCREEN_VERTEX", "FINAL_FRAGMENT");
+    v.material_color_program = program("MATERIAL_COLOR_COMPUTE", 0);
+    v.probe_trace_program = program("PROBE_TRACE_COMPUTE", 0);
+    v.probe_irradiance_program = program("PROBE_IRRADIANCE_COMPUTE", 0);
+    v.probe_distance_program = program("PROBE_DISTANCE_COMPUTE", 0);
 }
 
 /* ---------------------------------------------------------------- passes */
@@ -367,6 +460,35 @@ static void render_sun_dependent(void) {   /* the sky, its reflections and the s
     v.history_valid = 0;
 }
 
+static void update_probes(void) {
+    u32 phase = v.frame_number % v.probe_step, count = (v.probe_total - phase + v.probe_step - 1) / v.probe_step;
+    gl.UseProgram(v.probe_trace_program);
+    bind(0, GL_TEXTURE_2D, v.shadow_map);
+    bind(1, GL_TEXTURE_CUBE_MAP, v.sky_cube);
+    bind(2, GL_TEXTURE_2D, v.irradiance_atlas);
+    bind(3, GL_TEXTURE_2D, v.distance_atlas);
+    gl.BindImageTexture(0, v.ray_results, 0, 0, 0, GL_WRITE_ONLY, GL_RGBA16F);
+    gl.Uniform1ui(1, phase);
+    gl.Uniform1ui(2, v.probe_step);
+    gl.Uniform1i(3, v.probes_fresh);
+    gl.DispatchCompute(count * PROBE_RAYS / 64, 1, 1);
+    gl.MemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+
+    u32 programs[2] = { v.probe_irradiance_program, v.probe_distance_program }, atlases[2] = { v.irradiance_atlas, v.distance_atlas };
+    u32 formats[2] = { GL_RGBA16F, GL_RG16F };
+    gl.BindImageTexture(0, v.ray_results, 0, 0, 0, GL_READ_ONLY, GL_RGBA16F);
+    for (int i = 0; i < 2; i++) {
+        gl.UseProgram(programs[i]);
+        gl.BindImageTexture(1, atlases[i], 0, 0, 0, GL_READ_WRITE, formats[i]);
+        gl.Uniform1ui(1, phase);
+        gl.Uniform1ui(2, v.probe_step);
+        gl.Uniform1i(3, v.probes_fresh);
+        gl.DispatchCompute(count, 1, 1);
+    }
+    gl.MemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT);
+    v.probes_fresh = 0;
+}
+
 static void render_frame(float seconds) {
     update_camera_matrices();
     v.uniforms.camera[3] = seconds;
@@ -376,9 +498,11 @@ static void render_frame(float seconds) {
     v.uniforms.resolution[3] = 1.0f / (float)v.height;
     v.uniforms.options[0] = v.features;
     v.uniforms.options[1] = v.frame_number;
+    random_rotation(v.uniforms.ray_rotation);
     gl.BindBuffer(GL_UNIFORM_BUFFER, v.uniform_buffer);
     gl.BufferSubData(GL_UNIFORM_BUFFER, 0, sizeof v.uniforms, &v.uniforms);
     if (v.sun_changed) render_sun_dependent();
+    if (v.features & INDIRECT) update_probes();
 
     gl.BindFramebuffer(GL_FRAMEBUFFER, v.gbuffer_target);
     gl.Viewport(0, 0, (i32)v.width, (i32)v.height);
@@ -403,6 +527,8 @@ static void render_frame(float seconds) {
     bind(3, GL_TEXTURE_2D, v.occlusion);
     bind(4, GL_TEXTURE_CUBE_MAP, v.specular_cube);
     bind(5, GL_TEXTURE_2D, v.shadow_map);
+    bind(6, GL_TEXTURE_2D, v.irradiance_atlas);
+    bind(7, GL_TEXTURE_2D, v.distance_atlas);
     fullscreen(v.lit_target, v.width, v.height);
 
     u32 current = v.frame_number & 1;
@@ -552,6 +678,8 @@ int viewer_main(const char *scene_path, int screenshot, int validate) {
     upload_scene();
     create_targets();
     create_programs();
+    v.random = 0x9E3779B9u;
+    create_indirect_lighting();
     v.features = SHADOWS | AMBIENT_OCCLUSION | INDIRECT | BLOOM | ANTI_ALIASING | FOG;
     v.sun_elevation = 1.2f;
     v.sun_azimuth = 1.2f;
@@ -562,11 +690,12 @@ int viewer_main(const char *scene_path, int screenshot, int validate) {
         for (u32 i = 0; i < sizeof VIEWPOINTS / sizeof VIEWPOINTS[0]; i++) {
             place_camera(&VIEWPOINTS[i]);
             double frame_start = 0;
-            for (u32 frame = 0; frame < 48; frame++) {   /* let anti-aliasing and exposure settle */
+            u32 frames = i == 0 ? 400 : 60;   /* the first view also lets the light probes settle */
+            for (u32 frame = 0; frame < frames; frame++) {   /* let anti-aliasing and exposure settle */
                 v.exposure_adaptation = frame == 0 ? 1.0f : 0.1f;
-                if (frame == 47) gl.Finish(), frame_start = now_seconds();
+                if (frame == frames - 1) gl.Finish(), frame_start = now_seconds();
                 render_frame((float)frame / 30.0f);
-                if (frame == 47) gl.Finish(), print_milliseconds("GPU frame time: ", now_seconds() - frame_start);
+                if (frame == frames - 1) gl.Finish(), print_milliseconds("GPU frame time: ", now_seconds() - frame_start);
             }
             char path[64];
             append_text(append_number(append_text(path, "Scene View "), i + 1), ".png");

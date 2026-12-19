@@ -11,7 +11,10 @@
      bloom        Jimenez, "Next Generation Post Processing in Call of Duty:
                   Advanced Warfare" (SIGGRAPH 2014)
      tone mapping ACES, as fitted by Stephen Hill
-     normal maps  Schüler, "Normal Mapping without Precomputed Tangents" (2013) */
+     normal maps  Schüler, "Normal Mapping without Precomputed Tangents" (2013)
+     indirect light Majercik et al., "Dynamic Diffuse Global Illumination with
+                  Ray-Traced Irradiance Fields" (JCGT 2019): probes updated
+                  every frame by rays traced through our own BVH */
 
 layout(std140, binding = 0) uniform FrameUniforms {
     mat4 view_projection;            /* this frame, jittered for anti-aliasing */
@@ -21,7 +24,10 @@ layout(std140, binding = 0) uniform FrameUniforms {
     vec4 camera;                     /* position; w: seconds */
     vec4 sun;                        /* unit vector toward the sun */
     vec4 resolution;                 /* width, height, 1 / width, 1 / height */
-    uvec4 options;                   /* x: feature switches, y: frame number, z: debug view */
+    uvec4 options;                   /* x: feature switches, y: frame number */
+    mat4 ray_rotation;               /* random each frame, so probe rays cover every direction over time */
+    vec4 probe_grid;                 /* first probe's position; w: spacing */
+    uvec4 probe_counts;              /* probes along x, y, z; w: probe tiles per atlas row */
 };
 
 const float PI = 3.14159265;
@@ -135,6 +141,77 @@ vec3 environment_brdf(vec3 f0, float roughness, float nv) {
     vec2 ab = vec2(-1.04, 1.04) * a004 + r.zw;
     return f0 * ab.x + ab.y;
 }
+
+/* ---------------------------------------------------------------- light probes */
+
+const uint PROBE_RAYS = 128u;
+const int IRRADIANCE_TILE = 8, DISTANCE_TILE = 16;   /* octahedral maps with a one-texel border */
+
+layout(std430, binding = 5) buffer ProbeStates { float probe_active[]; };   /* 0 for probes stuck inside walls */
+
+vec2 sign_not_zero(vec2 v) { return vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0); }
+
+vec2 octahedral_encode(vec3 n) {   /* unit vector to -1..1 square */
+    vec2 p = n.xy / (abs(n.x) + abs(n.y) + abs(n.z));
+    return n.z >= 0.0 ? p : (1.0 - abs(p.yx)) * sign_not_zero(p);
+}
+
+vec3 octahedral_decode(vec2 e) {
+    vec3 n = vec3(e, 1.0 - abs(e.x) - abs(e.y));
+    if (n.z < 0.0) n.xy = (1.0 - abs(n.yx)) * sign_not_zero(n.xy);
+    return normalize(n);
+}
+
+uint probe_total() { return probe_counts.x * probe_counts.y * probe_counts.z; }
+ivec3 probe_cell(uint index) { return ivec3(index % probe_counts.x, (index / probe_counts.x) % probe_counts.y, index / (probe_counts.x * probe_counts.y)); }
+uint probe_index(ivec3 cell) { return uint(cell.x) + probe_counts.x * (uint(cell.y) + probe_counts.y * uint(cell.z)); }
+vec3 probe_position(ivec3 cell) { return probe_grid.xyz + vec3(cell) * probe_grid.w; }
+ivec2 probe_tile(uint index, int tile) { return ivec2(index % probe_counts.w, index / probe_counts.w) * tile; }
+
+vec2 probe_uv(uint index, vec3 direction, int tile, vec2 atlas_size) {
+    vec2 inside = (octahedral_encode(direction) * 0.5 + 0.5) * float(tile - 2) + 1.0;
+    return (vec2(probe_tile(index, tile)) + inside) / atlas_size;
+}
+
+vec3 ray_direction(uint ray) {   /* evenly spread over the sphere (spherical Fibonacci), then turned */
+    float z = 1.0 - (2.0 * float(ray) + 1.0) / float(PROBE_RAYS), r = sqrt(max(0.0, 1.0 - z * z));
+    float phi = 2.0 * PI * fract(float(ray) * 0.618034);
+    return mat3(ray_rotation) * vec3(r * cos(phi), r * sin(phi), z);
+}
+
+/* Irradiance at p from the eight surrounding probes, each weighted against light leaking through walls. */
+vec3 sample_probes(sampler2D irradiance_atlas, sampler2D distance_atlas, vec3 p, vec3 n, vec3 view) {
+    float spacing = probe_grid.w;
+    vec3 biased = p + (n * 0.2 + view * 0.8) * (0.3 * spacing);
+    ivec3 base = clamp(ivec3(floor((biased - probe_grid.xyz) / spacing)), ivec3(0), ivec3(probe_counts.xyz) - 2);
+    vec3 alpha = clamp((biased - probe_position(base)) / spacing, 0.0, 1.0);
+    vec2 irradiance_size = vec2(textureSize(irradiance_atlas, 0)), distance_size = vec2(textureSize(distance_atlas, 0));
+    vec3 sum = vec3(0.0);
+    float total = 0.0;
+    for (int i = 0; i < 8; i++) {
+        ivec3 offset = ivec3(i & 1, (i >> 1) & 1, i >> 2), cell = base + offset;
+        uint index = probe_index(cell);
+        vec3 trilinear = mix(1.0 - alpha, alpha, vec3(offset)), to_probe = probe_position(cell) - p;
+        float wrap = (dot(to_probe / max(length(to_probe), 1e-4), n) + 1.0) * 0.5;
+        float weight = wrap * wrap + 0.2;   /* probes behind the surface count less */
+        vec3 from_probe = biased - probe_position(cell);
+        float distance = length(from_probe);
+        vec2 moments = textureLod(distance_atlas, probe_uv(index, from_probe / max(distance, 1e-4), DISTANCE_TILE, distance_size), 0.0).rg;
+        if (distance > moments.x) {   /* Chebyshev: how likely the probe can see this point */
+            float variance = abs(moments.y - moments.x * moments.x), d = distance - moments.x;
+            float chebyshev = variance / (variance + d * d);
+            weight *= max(chebyshev * chebyshev * chebyshev, 0.05);
+        }
+        weight = max(weight, 1e-6);
+        if (weight < 0.2) weight *= weight * weight / 0.04;
+        weight *= trilinear.x * trilinear.y * trilinear.z * probe_active[index];
+        sum += weight * textureLod(irradiance_atlas, probe_uv(index, n, IRRADIANCE_TILE, irradiance_size), 0.0).rgb;
+        total += weight;
+    }
+    return total > 1e-5 ? sum / total : vec3(0.0);
+}
+
+float luminance(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 
 /* ================================================================ stages */
 
@@ -284,6 +361,8 @@ layout(binding = 2) uniform sampler2D depth_map;
 layout(binding = 3) uniform sampler2D occlusion_map;
 layout(binding = 4) uniform samplerCube sky_specular;
 layout(binding = 5) uniform sampler2DShadow shadow_map;
+layout(binding = 6) uniform sampler2D irradiance_atlas;
+layout(binding = 7) uniform sampler2D distance_atlas;
 in vec2 uv;
 out vec4 color;
 
@@ -329,13 +408,181 @@ void main() {
     vec3 specular = ggx_distribution(a * a, nh) * smith_visibility(a, nv, nl) * fresnel(f0, vh);
     vec3 direct = (diffuse_color / PI + specular) * sun_light * nl * (nl > 0.0 ? sun_shadow(p, n) : 0.0);
 
+    /* Irradiance is kept divided by pi (the cosine-weighted mean of incoming light), so albedo multiplies it directly. */
     float visibility = texelFetch(occlusion_map, pixel, 0).r;
-    vec3 irradiance = textureLod(sky_specular, n, SPECULAR_LEVELS - 1.0).rgb * PI;
-    vec3 ambient = diffuse_color / PI * irradiance * multi_bounce(visibility, diffuse_color);
-    vec3 reflected = textureLod(sky_specular, reflect(-view, n), roughness * (SPECULAR_LEVELS - 1.0)).rgb;
+    vec3 sky_irradiance = textureLod(sky_specular, n, SPECULAR_LEVELS - 1.0).rgb;
+    vec3 irradiance = enabled(INDIRECT) ? sample_probes(irradiance_atlas, distance_atlas, p, n, view) : sky_irradiance;
+    vec3 ambient = diffuse_color * irradiance * multi_bounce(visibility, diffuse_color);
+    /* Sky reflections dimmed where the probes see less light than open sky, as Unreal does with its lightmaps. */
+    float reflection_scale = enabled(INDIRECT) ? clamp(luminance(irradiance) / max(luminance(sky_irradiance), 1e-4), 0.0, 1.0) : 1.0;
+    vec3 reflected = textureLod(sky_specular, reflect(-view, n), roughness * (SPECULAR_LEVELS - 1.0)).rgb * reflection_scale;
     float specular_occlusion = clamp(pow(nv + visibility, exp2(-16.0 * a - 1.0)) - 1.0 + visibility, 0.0, 1.0);
     ambient += reflected * environment_brdf(f0, roughness, nv) * specular_occlusion;
     color = vec4(direct + ambient, 1.0);
+}
+#endif
+
+#ifdef MATERIAL_COLOR_COMPUTE
+layout(local_size_x = 1) in;
+layout(binding = 0) uniform sampler2D base_color_map;
+layout(std430, binding = 4) buffer MaterialColors { vec4 material_colors[]; };
+layout(location = 0) uniform uint material_index;
+layout(location = 1) uniform vec4 factor;
+void main() { material_colors[material_index] = textureLod(base_color_map, vec2(0.5), 20.0) * factor; }   /* the smallest level is the average */
+#endif
+
+#ifdef PROBE_TRACE_COMPUTE
+layout(local_size_x = 64) in;
+layout(std430, binding = 2) readonly buffer BvhNodes { vec4 nodes[]; };           /* two per node */
+layout(std430, binding = 3) readonly buffer BvhTriangles { vec4 triangles[]; };   /* three per triangle */
+layout(std430, binding = 4) readonly buffer MaterialColors { vec4 material_colors[]; };
+layout(binding = 0) uniform sampler2DShadow shadow_map;
+layout(binding = 1) uniform samplerCube sky;
+layout(binding = 2) uniform sampler2D irradiance_atlas;
+layout(binding = 3) uniform sampler2D distance_atlas;
+layout(rgba16f, binding = 0) uniform writeonly image2D ray_results;   /* x: ray, y: probe slot; a: distance, negative inside geometry */
+layout(location = 1) uniform uint probe_phase;
+layout(location = 2) uniform uint probe_step;
+layout(location = 3) uniform int first_update;
+
+float box_entry(vec3 origin, vec3 inverse_direction, vec4 low, vec4 high, float limit) {   /* 1e30 for a miss */
+    vec3 t0 = (low.xyz - origin) * inverse_direction, t1 = (high.xyz - origin) * inverse_direction;
+    vec3 near = min(t0, t1), far = max(t0, t1);
+    float entry = max(max(near.x, near.y), max(near.z, 0.0)), exit = min(min(far.x, far.y), min(far.z, limit));
+    return entry <= exit ? entry : 1e30;
+}
+
+/* Closest triangle along the ray, nearer child first, skipping boxes beyond the closest hit so far. */
+float trace(vec3 origin, vec3 direction, float limit, out uint hit) {
+    vec3 safe = mix(direction, vec3(1e-8), lessThan(abs(direction), vec3(1e-8)));
+    vec3 inverse_direction = 1.0 / safe;
+    uint stack[44];   /* more than the BVH's depth limit of 40 */
+    float stack_entry[44];
+    uint depth = 0u;
+    uint node = 0u;
+    hit = 0xFFFFFFFFu;
+    for (;;) {
+        vec4 low = nodes[node * 2u], high = nodes[node * 2u + 1u];
+        uint first = floatBitsToUint(low.w), count = floatBitsToUint(high.w);
+        if (count > 0u) {
+            for (uint t = first; t < first + count; t++) {   /* Möller-Trumbore */
+                vec3 p0 = triangles[t * 3u].xyz, e1 = triangles[t * 3u + 1u].xyz, e2 = triangles[t * 3u + 2u].xyz;
+                vec3 pv = cross(direction, e2);
+                float det = dot(e1, pv);
+                if (abs(det) < 1e-12) continue;
+                float inverse_det = 1.0 / det;
+                vec3 tv = origin - p0;
+                float u = dot(tv, pv) * inverse_det;
+                if (u < 0.0 || u > 1.0) continue;
+                vec3 qv = cross(tv, e1);
+                float v = dot(direction, qv) * inverse_det;
+                if (v < 0.0 || u + v > 1.0) continue;
+                float d = dot(e2, qv) * inverse_det;
+                if (d > 1e-4 && d < limit) limit = d, hit = t;
+            }
+        } else {
+            float left = box_entry(origin, inverse_direction, nodes[first * 2u], nodes[first * 2u + 1u], limit);
+            float right = box_entry(origin, inverse_direction, nodes[first * 2u + 2u], nodes[first * 2u + 3u], limit);
+            if (min(left, right) < 1e29) {
+                if (max(left, right) < 1e29) {
+                    stack[depth] = left <= right ? first + 1u : first;
+                    stack_entry[depth++] = max(left, right);
+                }
+                node = left <= right ? first : first + 1u;
+                continue;
+            }
+        }
+        do {
+            if (depth == 0u) return limit;
+            node = stack[--depth];
+        } while (stack_entry[depth] >= limit);
+    }
+}
+
+void main() {
+    uint slot = gl_GlobalInvocationID.x / PROBE_RAYS, ray = gl_GlobalInvocationID.x % PROBE_RAYS;
+    uint index = slot * probe_step + probe_phase;
+    if (index >= probe_total() || (first_update == 0 && probe_active[index] == 0.0)) return;   /* walls never move */
+    vec3 origin = probe_position(probe_cell(index)), direction = ray_direction(ray);
+    uint triangle;
+    float distance = trace(origin, direction, 1e4, triangle);
+    vec4 result = vec4(textureLod(sky, direction, 0.0).rgb, 1e4);
+    if (triangle != 0xFFFFFFFFu) {
+        uint material = floatBitsToUint(triangles[triangle * 3u].w);
+        vec3 n = normalize(cross(triangles[triangle * 3u + 1u].xyz, triangles[triangle * 3u + 2u].xyz));
+        bool back = dot(n, direction) > 0.0;
+        if (back && (material & 0x80000000u) == 0u) {
+            result = vec4(0.0, 0.0, 0.0, -distance);   /* the back of a closed surface: this probe is inside it */
+        } else {
+            if (back) n = -n;
+            vec3 p = origin + direction * distance, albedo = material_colors[material & 0x7FFFFFFFu].rgb;
+            vec4 s = shadow_matrix * vec4(p + n * 0.05, 1.0);
+            vec3 light = sunlight() * max(dot(n, sun.xyz), 0.0) * texture(shadow_map, vec3(s.xy, s.z - 0.0003)) / PI;
+            if (first_update == 0) light += sample_probes(irradiance_atlas, distance_atlas, p, n, -direction);   /* earlier bounces */
+            result = vec4(albedo * light, distance);
+        }
+    }
+    imageStore(ray_results, ivec2(ray, slot), result);
+}
+#endif
+
+#if defined(PROBE_IRRADIANCE_COMPUTE) || defined(PROBE_DISTANCE_COMPUTE)
+#ifdef PROBE_IRRADIANCE_COMPUTE
+const int TILE = IRRADIANCE_TILE;
+layout(rgba16f, binding = 1) uniform image2D atlas;
+#else
+const int TILE = DISTANCE_TILE;
+layout(rg16f, binding = 1) uniform image2D atlas;
+#endif
+layout(local_size_x = TILE, local_size_y = TILE) in;   /* one group per probe, one thread per atlas texel */
+layout(rgba16f, binding = 0) uniform readonly image2D ray_results;
+layout(location = 1) uniform uint probe_phase;
+layout(location = 2) uniform uint probe_step;
+layout(location = 3) uniform int first_update;
+shared vec4 rays[PROBE_RAYS];
+shared vec3 directions[PROBE_RAYS];
+shared uint backfaces;
+
+void main() {
+    uint slot = gl_WorkGroupID.x, index = slot * probe_step + probe_phase, local = gl_LocalInvocationIndex;
+    if (index >= probe_total() || (first_update == 0 && probe_active[index] == 0.0)) return;
+    if (local == 0u) backfaces = 0u;
+    barrier();
+    for (uint r = local; r < PROBE_RAYS; r += uint(TILE * TILE)) {
+        rays[r] = imageLoad(ray_results, ivec2(r, slot));
+        directions[r] = ray_direction(r);
+        if (rays[r].a < 0.0) atomicAdd(backfaces, 1u);
+    }
+    barrier();
+
+    /* Border texels repeat the interior texel across the octahedron's fold, so filtering never mixes in another probe. */
+    int n = TILE - 2;
+    ivec2 texel = ivec2(gl_LocalInvocationID.xy), source = clamp(texel, ivec2(1), ivec2(n));
+    bool left = texel.x == 0, right = texel.x == n + 1, top = texel.y == 0, bottom = texel.y == n + 1;
+    if ((left || right) && (top || bottom)) source = ivec2(left ? n : 1, top ? n : 1);
+    else if (top || bottom) source = ivec2(n + 1 - texel.x, top ? 1 : n);
+    else if (left || right) source = ivec2(left ? 1 : n, n + 1 - texel.y);
+    vec3 direction = octahedral_decode((vec2(source - 1) + 0.5) / float(n) * 2.0 - 1.0);
+
+    vec4 sum = vec4(0.0);
+    float weight_sum = 0.0;
+    for (uint r = 0u; r < PROBE_RAYS; r++) {
+        float w = max(0.0, dot(direction, directions[r]));
+#ifdef PROBE_DISTANCE_COMPUTE
+        w = pow(w, 50.0);   /* a narrow lobe: distance is a per-direction quantity */
+        float d = min(abs(rays[r].a), probe_grid.w * 1.5);
+        sum.xy += vec2(d, d * d) * w;
+#else
+        sum.rgb += rays[r].rgb * w;
+#endif
+        weight_sum += w;
+    }
+    vec4 result = weight_sum > 1e-5 ? sum / weight_sum : vec4(0.0);
+    ivec2 pixel = probe_tile(index, TILE) + texel;
+    imageStore(atlas, pixel, mix(result, imageLoad(atlas, pixel), first_update != 0 ? 0.0 : 0.85));   /* each probe updates every few frames */
+#ifdef PROBE_IRRADIANCE_COMPUTE
+    if (local == 0u) probe_active[index] = float(backfaces) < 0.25 * float(PROBE_RAYS) ? 1.0 : 0.0;
+#endif
 }
 #endif
 
@@ -469,7 +716,7 @@ void main() {
         barrier();
     }
     if (i == 0u) {
-        float average = clamp(sums[0] / weights[0], -6.0, 6.0);   /* limits, as a camera's range has */
+        float average = clamp(sums[0] / weights[0], -12.0, 6.0);   /* limits, as a camera's range has */
         float target = log2(0.18) - average;
         exposure = exp2(mix(log2(max(exposure, 1e-6)), target, adaptation));
     }

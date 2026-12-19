@@ -51,6 +51,7 @@ typedef void (*DebugCallback)(u32 source, u32 type, u32 id, u32 severity, i32 le
     X(void, VertexAttribIPointer, (u32, i32, u32, i32, const void *)) \
     X(void, EnableVertexAttribArray, (u32)) \
     X(void, Uniform1i, (i32, i32)) \
+    X(void, Uniform1ui, (i32, u32)) \
     X(void, Uniform1f, (i32, float)) \
     X(void, Uniform3f, (i32, float, float, float)) \
     X(void, Uniform4f, (i32, float, float, float, float)) \
@@ -108,7 +109,8 @@ enum {
     GL_DEPTH_ATTACHMENT = 0x8D00, GL_FRAMEBUFFER = 0x8D40, GL_RENDERBUFFER = 0x8D41, GL_SYNC_GPU_COMMANDS_COMPLETE = 0x9117,
     GL_SHADER_STORAGE_BUFFER = 0x90D2, GL_COMPUTE_SHADER = 0x91B9, GL_DEBUG_OUTPUT = 0x92E0,
     GL_MAP_READ_BIT = 0x0001, GL_DEPTH_BUFFER_BIT = 0x0100, GL_COLOR_BUFFER_BIT = 0x4000,
-    GL_SHADER_STORAGE_BARRIER_BIT = 0x2000, GL_ALL_BARRIER_BITS = (i32)0xFFFFFFFF
+    GL_SHADER_STORAGE_BARRIER_BIT = 0x2000, GL_SHADER_IMAGE_ACCESS_BARRIER_BIT = 0x20, GL_TEXTURE_FETCH_BARRIER_BIT = 0x08,
+    GL_RG16F = 0x822F, GL_ALL_BARRIER_BITS = (i32)0xFFFFFFFF
 };
 
 /* opengl.c: a headless context of the given version, with debug output counted when asked */

@@ -16,6 +16,7 @@ typedef struct {
     i32 base_color, normal, metallic_roughness;   /* image index, or -1 for none */
     float base_color_factor[4], metallic, roughness, alpha_cutoff;
     u32 alpha_mask;   /* glTF alphaMode MASK: cut out below alpha_cutoff */
+    u32 double_sided;
 } Material;
 
 typedef struct {
@@ -33,6 +34,13 @@ typedef struct {
     float bounds_min[3], bounds_max[3];
 } Scene;
 
+/* For ray tracing on the GPU; layouts match viewer.glsl. */
+typedef struct { float min[3]; u32 first; float max[3]; u32 count; } BvhNode;   /* count 0: children at first, first + 1 */
+typedef struct { float position[3]; u32 material; float edge1[3], unused1, edge2[3], unused2; } BvhTriangle;   /* material top bit: double-sided */
+typedef struct { BvhNode *nodes; BvhTriangle *triangles; u32 node_count, triangle_count; } Bvh;
+#define BVH_MAX_DEPTH 40
+
+void build_bvh(const Scene *scene, const u8 *skip_primitive, Bvh *bvh);
 void load_gltf(const char *path, Scene *scene);   /* fails with a message on anything it cannot read */
 int decode_png(const u8 *file, u64 size, Image *image);
 int decode_jpeg(const u8 *file, u64 size, Image *image);
