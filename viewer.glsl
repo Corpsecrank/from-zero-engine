@@ -765,6 +765,7 @@ layout(binding = 8) uniform sampler2D fog_map;
 layout(binding = 9) uniform sampler2D shadow_depth;      /* the shadow map again, read as plain depth */
 layout(binding = 10) uniform sampler2D previous_frame;   /* last frame's lit image, for reflections */
 layout(binding = 11) uniform samplerCubeArrayShadow light_shadows;
+layout(binding = 12) uniform sampler2D traced_reflections;   /* quarter size; a: 1 where traced */
 layout(location = 0) uniform int previous_valid;
 in vec2 uv;
 out vec4 color;
@@ -908,6 +909,8 @@ void main() {
     vec2 spread = (vec2(pixel_noise(gl_FragCoord.xy + 3.0), pixel_noise(gl_FragCoord.xy + 7.0)) - 0.5) * a;
     vec3 tangent = normalize(cross(abs(mirror.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), mirror));
     vec3 ray = normalize(mirror + tangent * spread.x + cross(mirror, tangent) * spread.y);
+    vec4 traced = textureLod(traced_reflections, uv, 0.0);
+    if (traced.a > 0.0) reflected = mix(reflected, traced.rgb / traced.a, traced.a * (1.0 - smoothstep(0.15, 0.3, roughness)));   /* off screen: the ray-traced view */
     vec4 on_screen = screen_reflection(p + n * 0.02, ray, roughness);
     reflected = mix(reflected, on_screen.rgb, on_screen.a);
     float specular_occlusion = clamp(pow(nv + visibility, exp2(-16.0 * a - 1.0)) - 1.0 + visibility, 0.0, 1.0);
@@ -936,21 +939,11 @@ layout(location = 1) uniform vec4 factor;
 void main() { material_colors[material_index] = textureLod(base_color_map, vec2(0.5), 20.0) * factor; }   /* the smallest level is the average */
 #endif
 
-#ifdef PROBE_TRACE_COMPUTE
-layout(local_size_x = 64) in;
+#if defined(PROBE_TRACE_COMPUTE) || defined(REFLECTION_TRACE_COMPUTE)
+/* Ray tracing through our own BVH, and the light leaving what a ray hits. */
 layout(std430, binding = 2) readonly buffer BvhNodes { vec4 nodes[]; };           /* two per node */
 layout(std430, binding = 3) readonly buffer BvhTriangles { vec4 triangles[]; };   /* three per triangle */
 layout(std430, binding = 4) readonly buffer MaterialColors { vec4 material_colors[]; };
-layout(binding = 0) uniform sampler2DShadow shadow_map;
-layout(binding = 1) uniform samplerCube sky;
-layout(binding = 2) uniform sampler2D irradiance_atlas;
-layout(binding = 3) uniform sampler2D distance_atlas;
-layout(binding = 4) uniform samplerCubeArrayShadow light_shadows;
-layout(rgba16f, binding = 0) uniform writeonly image2D ray_results;   /* x: ray, y: probe slot; a: distance, negative inside geometry */
-layout(location = 1) uniform uint probe_phase;
-layout(location = 2) uniform uint probe_step;
-layout(location = 3) uniform int first_update;
-
 float box_entry(vec3 origin, vec3 inverse_direction, vec4 low, vec4 high, float limit) {   /* 1e30 for a miss */
     vec3 t0 = (low.xyz - origin) * inverse_direction, t1 = (high.xyz - origin) * inverse_direction;
     vec3 near = min(t0, t1), far = max(t0, t1);
@@ -1005,6 +998,36 @@ float trace(vec3 origin, vec3 direction, float limit, out uint hit) {
     }
 }
 
+/* Light leaving a ray's hit, from its material's average colour: the sun, the local lights,
+   the light probes' bounce and any glow of its own (Lumen shades hits much like this). */
+vec3 hit_light(vec3 p, vec3 n, uint material, vec3 direction, bool with_bounce, sampler2DShadow sun_map,
+               samplerCubeArrayShadow local_maps, sampler2D irradiance_atlas, sampler2D distance_atlas) {
+    vec4 surface = material_colors[material & 0x7FFFFFFFu];
+    if (surface.w < 0.0) return surface.rgb * -surface.w;   /* glowing glass */
+    vec4 s = shadow_matrix * vec4(p + n * 0.05, 1.0);
+    vec3 light = sunlight() * max(dot(n, sun.xyz), 0.0) * texture(sun_map, vec3(s.xy, s.z - 0.0003)) / PI;
+    for (uint i = 0u; i < options.z; i++) {
+        vec3 toward, local = local_light(i, p, toward);
+        float facing_light = dot(n, toward);
+        if (facing_light > 0.0) light += local * facing_light * local_shadow(local_maps, i, p, n, 0.0, 1) / PI;
+    }
+    if (with_bounce) light += sample_probes(irradiance_atlas, distance_atlas, p, n, -direction);
+    return surface.rgb * light;
+}
+#endif
+
+#ifdef PROBE_TRACE_COMPUTE
+layout(local_size_x = 64) in;
+layout(binding = 0) uniform sampler2DShadow shadow_map;
+layout(binding = 1) uniform samplerCube sky;
+layout(binding = 2) uniform sampler2D irradiance_atlas;
+layout(binding = 3) uniform sampler2D distance_atlas;
+layout(binding = 4) uniform samplerCubeArrayShadow light_shadows;
+layout(rgba16f, binding = 0) uniform writeonly image2D ray_results;   /* x: ray, y: probe slot; a: distance, negative inside geometry */
+layout(location = 1) uniform uint probe_phase;
+layout(location = 2) uniform uint probe_step;
+layout(location = 3) uniform int first_update;
+
 void main() {
     uint slot = gl_GlobalInvocationID.x / PROBE_RAYS, ray = gl_GlobalInvocationID.x % PROBE_RAYS;
     uint index = slot * probe_step + probe_phase;
@@ -1021,16 +1044,8 @@ void main() {
             result = vec4(0.0, 0.0, 0.0, -distance);   /* the back of a closed surface: this probe is inside it */
         } else {
             if (back) n = -n;
-            vec3 p = origin + direction * distance, albedo = material_colors[material & 0x7FFFFFFFu].rgb;
-            vec4 s = shadow_matrix * vec4(p + n * 0.05, 1.0);
-            vec3 light = sunlight() * max(dot(n, sun.xyz), 0.0) * texture(shadow_map, vec3(s.xy, s.z - 0.0003)) / PI;
-            for (uint i = 0u; i < options.z; i++) {
-                vec3 toward, local = local_light(i, p, toward);
-                float facing_light = dot(n, toward);
-                if (facing_light > 0.0) light += local * facing_light * local_shadow(light_shadows, i, p, n, 0.0, 1) / PI;
-            }
-            if (first_update == 0) light += sample_probes(irradiance_atlas, distance_atlas, p, n, -direction);   /* earlier bounces */
-            result = vec4(albedo * light, distance);
+            vec3 p = origin + direction * distance;
+            result = vec4(hit_light(p, n, material, direction, first_update == 0, shadow_map, light_shadows, irradiance_atlas, distance_atlas), distance);
         }
     }
     imageStore(ray_results, ivec2(ray, slot), result);
@@ -1339,5 +1354,49 @@ void main() {
     float r2 = dot(d, d), w = exp(-3.0 * r2);
     /* a crater with the water it pushed aside heaped round its rim: no water made or lost */
     push = vec4(-CRATER_DEPTH * (1.0 - 3.0 * r2) * w, 0.0, 0.3 * w, 0.0);   /* and air driven into the water */
+}
+#endif
+
+#ifdef REFLECTION_TRACE_COMPUTE
+/* Reflections of what the screen cannot see: one ray per pixel of a quarter-size image, traced
+   through the BVH from smooth surfaces only. The lighting pass prefers screen-space hits, which
+   carry texture, and falls back to these (as Lumen does). */
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2DShadow shadow_map;
+layout(binding = 1) uniform samplerCube sky;
+layout(binding = 2) uniform sampler2D irradiance_atlas;
+layout(binding = 3) uniform sampler2D distance_atlas;
+layout(binding = 4) uniform samplerCubeArrayShadow light_shadows;
+layout(binding = 5) uniform sampler2D depth_map;
+layout(binding = 6) uniform sampler2D normal_roughness_map;
+layout(rgba16f, binding = 0) uniform writeonly image2D reflections;   /* a: 1 where a ray was traced */
+const float TRACED_ROUGHNESS = 0.3;   /* rougher surfaces reflect the probes' blur; the lighting pass uses the same limit */
+void main() {
+    ivec2 cell = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(cell, imageSize(reflections)))) return;
+    ivec2 pixel = min(cell * 4 + ivec2(options.y & 3u, (options.y >> 2u) & 3u), ivec2(resolution.xy) - 1);   /* a different one of the sixteen each frame */
+    float depth = texelFetch(depth_map, pixel, 0).r;
+    vec4 normal_roughness = texelFetch(normal_roughness_map, pixel, 0);
+    float roughness = abs(normal_roughness.a);
+    if (depth == 1.0 || roughness > TRACED_ROUGHNESS || normal_roughness.a > 1.5 || !enabled(REFLECTIONS)) {
+        imageStore(reflections, cell, vec4(0.0));
+        return;
+    }
+    vec3 p = world_from_depth((vec2(pixel) + 0.5) * resolution.zw, depth), view = normalize(camera.xyz - p);
+    vec3 n = normalize(normal_roughness.xyz), mirror = reflect(-view, n);
+    /* rough surfaces scatter the ray; the anti-aliasing averages the noise away */
+    vec2 spread = (vec2(pixel_noise(vec2(pixel) + 3.0), pixel_noise(vec2(pixel) + 7.0)) - 0.5) * roughness * roughness;
+    vec3 tangent = normalize(cross(abs(mirror.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), mirror));
+    vec3 ray = normalize(mirror + tangent * spread.x + cross(mirror, tangent) * spread.y);
+    uint triangle;
+    float distance = trace(p + n * 0.01, ray, 100.0, triangle);
+    vec3 radiance = textureLod(sky, ray, 0.0).rgb;
+    if (triangle != 0xFFFFFFFFu) {
+        vec3 hit_normal = normalize(cross(triangles[triangle * 3u + 1u].xyz, triangles[triangle * 3u + 2u].xyz));
+        if (dot(hit_normal, ray) > 0.0) hit_normal = -hit_normal;
+        radiance = hit_light(p + ray * distance, hit_normal, floatBitsToUint(triangles[triangle * 3u].w), ray, enabled(INDIRECT),
+                             shadow_map, light_shadows, irradiance_atlas, distance_atlas);
+    }
+    imageStore(reflections, cell, vec4(radiance, 1.0));
 }
 #endif

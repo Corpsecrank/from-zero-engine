@@ -56,7 +56,7 @@ static struct {
     u32 vertex_array, vertex_buffer, index_buffer, uniform_buffer, exposure_buffer, readback[2];
     u32 *image_textures, white_texture, flat_normal_texture;
     u32 fog_program, fog, fog_target;
-    u32 light_shadow_program, light_shadows, light_shadow_target;
+    u32 light_shadow_program, light_shadows, light_shadow_target, reflection_program, reflections;
     u32 spray_program, wave_program, impact_program, wave[2], wave_target[2], wave_current;
     float wave_time;
     u32 shadow_program, gbuffer_program, sky_program, specular_program, occlusion_program, lighting_program;
@@ -310,6 +310,7 @@ static void create_targets(void) {
     v.lit = texture(GL_TEXTURE_2D, GL_RGBA16F, w, h, 1, GL_NEAREST);
     v.lit_target = target(1, &v.lit, 0);
     v.spray_target = target(1, &v.lit, v.depth);
+    v.reflections = texture(GL_TEXTURE_2D, GL_RGBA16F, w / 4, h / 4, 1, GL_LINEAR);
     gl.GenTextures(1, &v.light_shadows);
     gl.BindTexture(GL_TEXTURE_CUBE_MAP_ARRAY, v.light_shadows);
     gl.TexStorage3D(GL_TEXTURE_CUBE_MAP_ARRAY, 1, GL_DEPTH_COMPONENT32F, LIGHT_SHADOW_SIZE, LIGHT_SHADOW_SIZE, MAX_LIGHTS * 6);
@@ -390,7 +391,7 @@ static void create_indirect_lighting(void) {
         const Material *m = &s->materials[i];
         bind(0, GL_TEXTURE_2D, m->base_color >= 0 ? v.image_textures[m->base_color] : v.white_texture);
         gl.Uniform1ui(0, i);
-        gl.Uniform4f(1, m->base_color_factor[0], m->base_color_factor[1], m->base_color_factor[2], m->base_color_factor[3]);
+        gl.Uniform4f(1, m->base_color_factor[0], m->base_color_factor[1], m->base_color_factor[2], m->lamp ? -15.0f : m->base_color_factor[3]);   /* below zero: glows this brightly */
         gl.DispatchCompute(1, 1, 1);
     }
     gl.MemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
@@ -439,6 +440,7 @@ static void create_programs(void) {
     v.gbuffer_program = program("SCENE_VERTEX", "GBUFFER_FRAGMENT");
     v.spray_program = program("SPRAY_VERTEX", "SPRAY_FRAGMENT");
     v.light_shadow_program = program("SCENE_VERTEX", "LIGHT_SHADOW_FRAGMENT");
+    v.reflection_program = program("REFLECTION_TRACE_COMPUTE", 0);
     v.wave_program = program("WAVE_COMPUTE", 0);
     v.impact_program = program("IMPACT_VERTEX", "IMPACT_FRAGMENT");
     v.sky_program = program("FULLSCREEN_VERTEX", "SKY_FRAGMENT");
@@ -674,6 +676,18 @@ static void render_frame(float seconds) {
     bind(3, GL_TEXTURE_2D, v.distance_atlas);
     fullscreen(v.fog_target, v.width / 2, v.height / 2);
 
+    gl.UseProgram(v.reflection_program);
+    bind(0, GL_TEXTURE_2D, v.shadow_map);
+    bind(1, GL_TEXTURE_CUBE_MAP, v.sky_cube);
+    bind(2, GL_TEXTURE_2D, v.irradiance_atlas);
+    bind(3, GL_TEXTURE_2D, v.distance_atlas);
+    bind(4, GL_TEXTURE_CUBE_MAP_ARRAY, v.light_shadows);
+    bind(5, GL_TEXTURE_2D, v.depth);
+    bind(6, GL_TEXTURE_2D, v.normal);
+    gl.BindImageTexture(0, v.reflections, 0, 0, 0, GL_WRITE_ONLY, GL_RGBA16F);
+    gl.DispatchCompute((v.width / 4 + 7) / 8, (v.height / 4 + 7) / 8, 1);
+    gl.MemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
+
     gl.UseProgram(v.lighting_program);
     bind(0, GL_TEXTURE_2D, v.albedo);
     bind(1, GL_TEXTURE_2D, v.normal);
@@ -689,6 +703,7 @@ static void render_frame(float seconds) {
     u32 current = v.frame_number & 1;
     bind(10, GL_TEXTURE_2D, v.history[current ^ 1]);
     bind(11, GL_TEXTURE_CUBE_MAP_ARRAY, v.light_shadows);
+    bind(12, GL_TEXTURE_2D, v.reflections);
     gl.Uniform1i(0, v.history_valid);
     fullscreen(v.lit_target, v.width, v.height);
     gl.BindSampler(9, 0);
