@@ -8,7 +8,7 @@
    ====================================================================== */
 
 enum {
-    SYS_WRITE = 1, SYS_CLOSE = 3, SYS_POLL = 7, SYS_MMAP = 9, SYS_SOCKET = 41,
+    SYS_WRITE = 1, SYS_CLOSE = 3, SYS_LSEEK = 8, SYS_MUNMAP = 11, SYS_POLL = 7, SYS_MMAP = 9, SYS_SOCKET = 41,
     SYS_CONNECT = 42, SYS_SENDMSG = 46, SYS_RECVMSG = 47, SYS_FTRUNCATE = 77,
     SYS_CLOCK_GETTIME = 228, SYS_EXIT_GROUP = 231, SYS_OPENAT = 257, SYS_MEMFD_CREATE = 319
 };
@@ -52,6 +52,25 @@ int write_file(const char *path, const u8 *bytes, u64 count) {
     return SYSCALL(SYS_CLOSE, fd, 0, 0) == 0 && written;
 }
 
+void *read_file(const char *path, u64 *size) {   /* mapped read-only; never released */
+    int fd = (int)system_call(SYS_OPENAT, -100, (i64)path, 02000000 /* read-only, cloexec */, 0, 0, 0);
+    if (fd < 0) return 0;
+    i64 length = SYSCALL(SYS_LSEEK, fd, 0, 2 /* SEEK_END */);
+    void *bytes = length > 0 ? (void *)system_call(SYS_MMAP, 0, length, 1 /* read */, 2 /* private */, fd, 0) : 0;
+    SYSCALL(SYS_CLOSE, fd, 0, 0);
+    if (length <= 0 || (u64)bytes > (u64)-4096) return 0;
+    *size = (u64)length;
+    return bytes;
+}
+
+void *allocate_memory(u64 size) {
+    void *memory = (void *)system_call(SYS_MMAP, 0, (i64)size, 3, 0x22 /* private, anonymous */, -1, 0);
+    if ((u64)memory > (u64)-4096) fail("out of memory");
+    return memory;
+}
+
+void release_memory(void *memory, u64 size) { SYSCALL(SYS_MUNMAP, memory, size, 0); }
+
 double now_seconds(void) {
     struct { i64 seconds, nanoseconds; } time;
     SYSCALL(SYS_CLOCK_GETTIME, 1 /* CLOCK_MONOTONIC */, &time, 0);
@@ -75,9 +94,7 @@ static const char *find_environment(const char *name) {
    Every message is: object id, (size << 16 | opcode), then 32-bit arguments.
    ====================================================================== */
 
-#define SCALE 2
-#define WINDOW_W (RENDER_W * SCALE)
-#define WINDOW_H (RENDER_H * SCALE)
+static u32 window_width, window_height;
 
 struct io_vector { void *base; u64 length; };
 struct message_header {
@@ -316,7 +333,7 @@ static void connect_to_compositor(void) {
 }
 
 static void create_buffers(void) {
-    i64 frame_bytes = (i64)WINDOW_W * WINDOW_H * 4, pool_bytes = frame_bytes * 2;
+    i64 frame_bytes = (i64)window_width * window_height * 4, pool_bytes = frame_bytes * 2;
     int fd = (int)SYSCALL(SYS_MEMFD_CREATE, "scratch-engine", 1 /* MFD_CLOEXEC */, 0);
     if (fd < 0 || SYSCALL(SYS_FTRUNCATE, fd, pool_bytes, 0) < 0) fail("cannot create shared memory");
     u8 *memory = (u8 *)system_call(SYS_MMAP, 0, pool_bytes, 3 /* read|write */, 1 /* MAP_SHARED */, fd, 0);
@@ -335,15 +352,17 @@ static void create_buffers(void) {
         begin_request(pool, 0);   /* create_buffer */
         put_u32(window_buffer[i].id);
         put_u32((u32)(i * frame_bytes));
-        put_u32(WINDOW_W);
-        put_u32(WINDOW_H);
-        put_u32(WINDOW_W * 4);
+        put_u32(window_width);
+        put_u32(window_height);
+        put_u32(window_width * 4);
         put_u32(1);   /* XRGB8888 */
         send_request();
     }
 }
 
-void window_open(const char *title) {
+void window_open(const char *title, u32 width, u32 height) {
+    window_width = width;
+    window_height = height;
     connect_to_compositor();
     wl.registry = new_id();
     begin_request(1, 1);   /* wl_display.get_registry */
@@ -374,8 +393,8 @@ void window_open(const char *title) {
     send_request();
     for (u32 opcode = 7; opcode <= 8; opcode++) {   /* max and min size: a fixed window */
         begin_request(wl.toplevel, opcode);
-        put_u32(WINDOW_W);
-        put_u32(WINDOW_H);
+        put_u32(window_width);
+        put_u32(window_height);
         send_request();
     }
     if (wl.decoration_manager) {   /* ask for a title bar drawn by the desktop */
@@ -396,13 +415,14 @@ void window_open(const char *title) {
     wl.frame_ready = 1;
 }
 
-static void present(const u32 *pixels, int which) {
-    u32 *out = window_buffer[which].pixels;
-    for (int y = 0; y < RENDER_H; y++) {   /* each rendered pixel becomes a SCALE x SCALE block */
-        const u32 *source = pixels + y * RENDER_W;
-        u32 *first_row = out + y * SCALE * WINDOW_W;
-        for (int x = 0; x < WINDOW_W; x++) first_row[x] = source[x / SCALE];
-        for (int copy = 1; copy < SCALE; copy++) memcpy(first_row + copy * WINDOW_W, first_row, WINDOW_W * 4);
+static void present(const u32 *pixels, u32 width, u32 height, int which) {
+    u32 *out = window_buffer[which].pixels, scale = window_width / width;
+    for (u32 y = 0; y < height; y++) {   /* each rendered pixel becomes a scale x scale block */
+        const u32 *source = pixels + y * width;
+        u32 *first_row = out + y * scale * window_width;
+        for (u32 x = 0; x < window_width; x++) first_row[x] = source[x / scale];
+        for (u32 copy = 1; copy < scale; copy++)
+            for (u32 x = 0; x < window_width; x++) first_row[copy * window_width + x] = first_row[x];
     }
     window_buffer[which].busy = 1;
 
@@ -414,8 +434,8 @@ static void present(const u32 *pixels, int which) {
     begin_request(wl.surface, 2);   /* damage */
     put_u32(0);
     put_u32(0);
-    put_u32(WINDOW_W);
-    put_u32(WINDOW_H);
+    put_u32(window_width);
+    put_u32(window_height);
     send_request();
     wl.frame_callback = new_id();
     begin_request(wl.surface, 3);   /* ask to be told when to draw the next frame */
@@ -438,7 +458,7 @@ int window_wait(void) {
     }
 }
 
-void window_present(const u32 *pixels) { present(pixels, free_buffer()); }
+void window_present(const u32 *pixels, u32 width, u32 height) { present(pixels, width, height, free_buffer()); }
 
 /* ======================================================================
    Entry point: there is no C runtime, so we start at _start ourselves

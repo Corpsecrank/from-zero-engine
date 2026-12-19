@@ -12,6 +12,9 @@
    or use the arrow keys to look, F12 screenshot, Esc quit. Collect the gems. */
 
 #include "engine.h"
+#ifdef GPU_BACKENDS
+#include "scene.h"
+#endif
 
 /* ======================================================================
    Memory routines the compiler expects, and text helpers
@@ -101,7 +104,7 @@ void __attribute__((noreturn)) fail(const char *reason) {
 
 typedef struct { float x, y, z; } Vec3;
 
-static float sine(float angle) {
+float sine(float angle) {
     double a = angle;
     a -= (double)(i64)(a / (2 * PI)) * (2 * PI);
     if (a > PI) a -= 2 * PI;
@@ -114,9 +117,9 @@ static float sine(float angle) {
     return (float)sum;
 }
 
-static float cosine(float angle) { return sine(angle + (float)(PI / 2)); }
+float cosine(float angle) { return sine(angle + (float)(PI / 2)); }
 
-static float square_root(float value) {
+float square_root(float value) {
     if (value <= 0) return 0;
     float guess = value > 1 ? value : 1;
     for (int i = 0; i < 24; i++) guess = 0.5f * (guess + value / guess);   /* Newton */
@@ -461,10 +464,6 @@ void frame_matrices(const Frame *f, ClipConvention convention, float world[16], 
    PNG files: CRC32, Adler-32 and uncompressed deflate blocks by hand
    ====================================================================== */
 
-#define PNG_RAW_SIZE (RENDER_H * (1 + RENDER_W * 3))
-static u8 png_raw[PNG_RAW_SIZE];
-static u8 png_idat[2 + PNG_RAW_SIZE + (PNG_RAW_SIZE / 65535 + 1) * 5 + 4];
-
 static u32 crc_update(u32 crc, const u8 *bytes, u64 count) {
     for (u64 i = 0; i < count; i++) {
         crc ^= bytes[i];
@@ -480,8 +479,8 @@ static void put_big_endian(u8 *out, u32 value) {
     out[3] = (u8)value;
 }
 
-static u8 png_file[8 + 25 + 12 + sizeof png_idat + 12];
-static u32 png_size;
+static u8 *png_file;
+static u64 png_size;
 
 static void add_chunk(const char *type, const u8 *data, u32 size) {
     u8 *chunk = png_file + png_size;
@@ -492,56 +491,64 @@ static void add_chunk(const char *type, const u8 *data, u32 size) {
     png_size += size + 12;
 }
 
-static void save_png(const char *path, const u32 *pixels) {
-    u32 r = 0;
-    for (int i = 0; i < RENDER_W * RENDER_H; i++) {
-        if (i % RENDER_W == 0) png_raw[r++] = 0;   /* filter: none */
-        png_raw[r++] = (u8)(pixels[i] >> 16);
-        png_raw[r++] = (u8)(pixels[i] >> 8);
-        png_raw[r++] = (u8)pixels[i];
+void save_png(const char *path, const u32 *pixels, u32 width, u32 height) {
+    u64 raw_size = (u64)height * (1 + width * 3), idat_capacity = 2 + raw_size + (raw_size / 65535 + 1) * 5 + 4;
+    u64 file_capacity = 8 + 25 + 12 + idat_capacity + 12;
+    u8 *raw = allocate_memory(raw_size), *idat = allocate_memory(idat_capacity);
+    png_file = allocate_memory(file_capacity);
+    u64 r = 0;
+    for (u64 i = 0; i < (u64)width * height; i++) {
+        if (i % width == 0) raw[r++] = 0;   /* filter: none */
+        raw[r++] = (u8)(pixels[i] >> 16);
+        raw[r++] = (u8)(pixels[i] >> 8);
+        raw[r++] = (u8)pixels[i];
     }
 
-    u32 i = 0, adler_low = 1, adler_high = 0;
-    png_idat[i++] = 0x78;   /* zlib header */
-    png_idat[i++] = 0x01;
-    for (u32 done = 0; done < PNG_RAW_SIZE;) {
-        u32 block = PNG_RAW_SIZE - done > 65535 ? 65535 : PNG_RAW_SIZE - done;
-        png_idat[i++] = done + block == PNG_RAW_SIZE;   /* last-block flag; type 0 = stored */
-        png_idat[i++] = (u8)block;
-        png_idat[i++] = (u8)(block >> 8);
-        png_idat[i++] = (u8)~block;
-        png_idat[i++] = (u8)(~block >> 8);
+    u64 i = 0;
+    u32 adler_low = 1, adler_high = 0;
+    idat[i++] = 0x78;   /* zlib header */
+    idat[i++] = 0x01;
+    for (u64 done = 0; done < raw_size;) {
+        u32 block = raw_size - done > 65535 ? 65535 : (u32)(raw_size - done);
+        idat[i++] = done + block == raw_size;   /* last-block flag; type 0 = stored */
+        idat[i++] = (u8)block;
+        idat[i++] = (u8)(block >> 8);
+        idat[i++] = (u8)~block;
+        idat[i++] = (u8)(~block >> 8);
         for (u32 k = 0; k < block; k++) {
-            u8 byte = png_raw[done + k];
-            png_idat[i++] = byte;
+            u8 byte = raw[done + k];
+            idat[i++] = byte;
             adler_low = (adler_low + byte) % 65521;
             adler_high = (adler_high + adler_low) % 65521;
         }
         done += block;
     }
-    put_big_endian(png_idat + i, adler_high << 16 | adler_low);
+    put_big_endian(idat + i, adler_high << 16 | adler_low);
     i += 4;
 
     u8 header[13] = { 0 };
-    put_big_endian(header, RENDER_W);
-    put_big_endian(header + 4, RENDER_H);
+    put_big_endian(header, width);
+    put_big_endian(header + 4, height);
     header[8] = 8;   /* bits per channel */
     header[9] = 2;   /* RGB */
 
     memcpy(png_file, "\x89PNG\r\n\x1a\n", 8);
     png_size = 8;
     add_chunk("IHDR", header, 13);
-    add_chunk("IDAT", png_idat, i);
+    add_chunk("IDAT", idat, (u32)i);
     add_chunk("IEND", header, 0);
     print(write_file(path, png_file, png_size) ? "Saved " : "Could not save ");
     print(path);
     print("\n");
+    release_memory(png_file, file_capacity);
+    release_memory(idat, idat_capacity);
+    release_memory(raw, raw_size);
 }
 
 static void save_screenshot(const Backend *backend, const u32 *pixels) {
     char path[64];
     append_text(append_text(append_text(path, "Screenshot "), backend->name), ".png");
-    save_png(path, pixels);
+    save_png(path, pixels, RENDER_W, RENDER_H);
 }
 
 /* ======================================================================
@@ -784,7 +791,7 @@ static int compare_backends(void) {
         }
         char path[64];
         append_text(append_text(append_text(path, "Difference "), backend->name), ".png");
-        save_png(path, difference_pixels);
+        save_png(path, difference_pixels, RENDER_W, RENDER_H);
 
         u64 total = RENDER_W * RENDER_H;
         u64 close_hundredths = (u64)close * 10000 / total;
@@ -816,7 +823,7 @@ static int play(const Backend *backend, int validate) {
     if (!backend->start(validate)) fail("this backend could not start");
     char title[64];
     append_text(append_text(title, "Scratch Engine - "), backend->name);
-    window_open(title);
+    window_open(title, RENDER_W * 2, RENDER_H * 2);
     print("Scratch Engine running on ");
     print(backend->name);
     print(". WASD move, Shift run, Space jump, drag mouse to look, F12 screenshot, Esc quit.\n");
@@ -834,7 +841,7 @@ static int play(const Backend *backend, int validate) {
             input.screenshot_requested = 0;
             save_screenshot(backend, pixels);
         }
-        window_present(pixels);
+        window_present(pixels, RENDER_W, RENDER_H);
 
         frames++;
         if (time - fps_timer >= 1) {
@@ -857,10 +864,14 @@ static int play(const Backend *backend, int validate) {
 int engine_main(int argument_count, char **arguments) {
     const Backend *backend = &software_backend;
     int validate = 0, screenshot = 0, compare = 0;
+    const char *scene = 0;
     for (int i = 1; i < argument_count; i++) {
         if (text_equal(arguments[i], "--validate")) validate = 1;
         else if (text_equal(arguments[i], "--screenshot")) screenshot = 1;
         else if (text_equal(arguments[i], "--compare")) compare = 1;
+#ifdef GPU_BACKENDS
+        else if (text_equal(arguments[i], "--scene") && i + 1 < argument_count) scene = arguments[++i];
+#endif
         else if (text_equal(arguments[i], "--backend") && i + 1 < argument_count) {
             backend = 0;
             for (int b = 0; b < BACKEND_COUNT; b++)
@@ -875,9 +886,12 @@ int engine_main(int argument_count, char **arguments) {
             }
             i++;
         } else {
-            fail("usage: scratch-engine [--backend name] [--validate] [--screenshot | --compare]");
+            fail("usage: scratch-engine [--backend name | --scene file.gltf] [--validate] [--screenshot | --compare]");
         }
     }
+#ifdef GPU_BACKENDS
+    if (scene) return viewer_main(scene, screenshot, validate);
+#endif
 
     build_textures();
     build_level();

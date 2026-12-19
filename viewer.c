@@ -1,0 +1,617 @@
+/* The scene viewer: a deferred, physically based OpenGL renderer for glTF
+   scenes. Each frame: sun shadow map (only when the sun moves), G-buffer,
+   ambient occlusion, lighting, temporal anti-aliasing, bloom, auto exposure
+   and tone mapping. The shaders are in viewer.glsl, built into the program. */
+
+#include "scene.h"
+#include "gl.h"
+
+extern const char viewer_glsl[];
+__asm__(".section .rodata\n.global viewer_glsl\n.hidden viewer_glsl\nviewer_glsl:\n.incbin \"viewer.glsl\"\n.byte 0\n.previous");
+
+#define SHADOW_SIZE 4096
+#define SKY_SIZE 128
+#define SPECULAR_LEVELS 6
+#define BLOOM_LEVELS 6
+#define NEAR 0.05f
+#define FAR 200.0f
+
+enum { SHADOWS = 1, AMBIENT_OCCLUSION = 2, INDIRECT = 4, BLOOM = 8, ANTI_ALIASING = 16, FOG = 32 };
+
+typedef struct {   /* matches FrameUniforms in viewer.glsl (std140) */
+    float view_projection[16], inverse_view_projection[16], previous_view_projection[16], shadow_matrix[16];
+    float camera[4], sun[4], resolution[4];
+    u32 options[4];
+} FrameUniforms;
+
+static struct {
+    Scene scene;
+    u32 width, height, frame_number, features;
+    u32 vertex_array, vertex_buffer, index_buffer, uniform_buffer, exposure_buffer, readback[2];
+    u32 *image_textures, white_texture, flat_normal_texture;
+    u32 shadow_program, gbuffer_program, sky_program, specular_program, occlusion_program, lighting_program;
+    u32 anti_aliasing_program, bloom_down_program, bloom_up_program, exposure_program, final_program;
+    u32 shadow_map, sky_cube, specular_cube, albedo, normal, depth, occlusion, lit, history[2], bloom[BLOOM_LEVELS], output;
+    u32 shadow_target, gbuffer_target, occlusion_target, lit_target, history_target[2], bloom_target[BLOOM_LEVELS];
+    u32 output_target, scratch_target;
+    FrameUniforms uniforms;
+    float camera[3], yaw, pitch, sun_elevation, sun_azimuth, unjittered[16], exposure_adaptation;
+    int sun_changed, history_valid;
+} v;
+
+/* ---------------------------------------------------------------- matrices */
+
+static void multiply(float out[16], const float a[16], const float b[16]) {   /* column-major: out = a * b */
+    float result[16];
+    for (int column = 0; column < 4; column++)
+        for (int row = 0; row < 4; row++) {
+            float sum = 0;
+            for (int k = 0; k < 4; k++) sum += a[k * 4 + row] * b[column * 4 + k];
+            result[column * 4 + row] = sum;
+        }
+    memcpy(out, result, sizeof result);
+}
+
+static void invert(float out[16], const float m[16]) {   /* cofactors over the determinant */
+    float c[16];
+    c[0] = m[5] * m[10] * m[15] - m[5] * m[11] * m[14] - m[9] * m[6] * m[15] + m[9] * m[7] * m[14] + m[13] * m[6] * m[11] - m[13] * m[7] * m[10];
+    c[4] = -m[4] * m[10] * m[15] + m[4] * m[11] * m[14] + m[8] * m[6] * m[15] - m[8] * m[7] * m[14] - m[12] * m[6] * m[11] + m[12] * m[7] * m[10];
+    c[8] = m[4] * m[9] * m[15] - m[4] * m[11] * m[13] - m[8] * m[5] * m[15] + m[8] * m[7] * m[13] + m[12] * m[5] * m[11] - m[12] * m[7] * m[9];
+    c[12] = -m[4] * m[9] * m[14] + m[4] * m[10] * m[13] + m[8] * m[5] * m[14] - m[8] * m[6] * m[13] - m[12] * m[5] * m[10] + m[12] * m[6] * m[9];
+    c[1] = -m[1] * m[10] * m[15] + m[1] * m[11] * m[14] + m[9] * m[2] * m[15] - m[9] * m[3] * m[14] - m[13] * m[2] * m[11] + m[13] * m[3] * m[10];
+    c[5] = m[0] * m[10] * m[15] - m[0] * m[11] * m[14] - m[8] * m[2] * m[15] + m[8] * m[3] * m[14] + m[12] * m[2] * m[11] - m[12] * m[3] * m[10];
+    c[9] = -m[0] * m[9] * m[15] + m[0] * m[11] * m[13] + m[8] * m[1] * m[15] - m[8] * m[3] * m[13] - m[12] * m[1] * m[11] + m[12] * m[3] * m[9];
+    c[13] = m[0] * m[9] * m[14] - m[0] * m[10] * m[13] - m[8] * m[1] * m[14] + m[8] * m[2] * m[13] + m[12] * m[1] * m[10] - m[12] * m[2] * m[9];
+    c[2] = m[1] * m[6] * m[15] - m[1] * m[7] * m[14] - m[5] * m[2] * m[15] + m[5] * m[3] * m[14] + m[13] * m[2] * m[7] - m[13] * m[3] * m[6];
+    c[6] = -m[0] * m[6] * m[15] + m[0] * m[7] * m[14] + m[4] * m[2] * m[15] - m[4] * m[3] * m[14] - m[12] * m[2] * m[7] + m[12] * m[3] * m[6];
+    c[10] = m[0] * m[5] * m[15] - m[0] * m[7] * m[13] - m[4] * m[1] * m[15] + m[4] * m[3] * m[13] + m[12] * m[1] * m[7] - m[12] * m[3] * m[5];
+    c[14] = -m[0] * m[5] * m[14] + m[0] * m[6] * m[13] + m[4] * m[1] * m[14] - m[4] * m[2] * m[13] - m[12] * m[1] * m[6] + m[12] * m[2] * m[5];
+    c[3] = -m[1] * m[6] * m[11] + m[1] * m[7] * m[10] + m[5] * m[2] * m[11] - m[5] * m[3] * m[10] - m[9] * m[2] * m[7] + m[9] * m[3] * m[6];
+    c[7] = m[0] * m[6] * m[11] - m[0] * m[7] * m[10] - m[4] * m[2] * m[11] + m[4] * m[3] * m[10] + m[8] * m[2] * m[7] - m[8] * m[3] * m[6];
+    c[11] = -m[0] * m[5] * m[11] + m[0] * m[7] * m[9] + m[4] * m[1] * m[11] - m[4] * m[3] * m[9] - m[8] * m[1] * m[7] + m[8] * m[3] * m[5];
+    c[15] = m[0] * m[5] * m[10] - m[0] * m[6] * m[9] - m[4] * m[1] * m[10] + m[4] * m[2] * m[9] + m[8] * m[1] * m[6] - m[8] * m[2] * m[5];
+    float determinant = m[0] * c[0] + m[1] * c[4] + m[2] * c[8] + m[3] * c[12];
+    for (int i = 0; i < 16; i++) out[i] = c[i] / determinant;
+}
+
+/* A view matrix from an eye position and its right, up and forward axes. */
+static void view_matrix(float out[16], const float eye[3], const float right[3], const float up[3], const float forward[3]) {
+    for (int i = 0; i < 3; i++) {
+        out[i * 4 + 0] = right[i];
+        out[i * 4 + 1] = up[i];
+        out[i * 4 + 2] = -forward[i];
+        out[i * 4 + 3] = 0;
+    }
+    out[12] = -(right[0] * eye[0] + right[1] * eye[1] + right[2] * eye[2]);
+    out[13] = -(up[0] * eye[0] + up[1] * eye[1] + up[2] * eye[2]);
+    out[14] = forward[0] * eye[0] + forward[1] * eye[1] + forward[2] * eye[2];
+    out[15] = 1;
+}
+
+static void normalize3(float v[3]) {
+    float length = square_root(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    for (int i = 0; i < 3; i++) v[i] /= length;
+}
+
+static void cross3(float out[3], const float a[3], const float b[3]) {
+    out[0] = a[1] * b[2] - a[2] * b[1];
+    out[1] = a[2] * b[0] - a[0] * b[2];
+    out[2] = a[0] * b[1] - a[1] * b[0];
+}
+
+static float halton(u32 index, u32 base) {   /* low-discrepancy sequence for the sub-pixel jitter */
+    float result = 0, fraction = 1;
+    for (; index; index /= base) result += (fraction /= (float)base) * (float)(index % base);
+    return result;
+}
+
+static void camera_axes(float forward[3], float right[3], float up[3]) {
+    float cp = cosine(v.pitch), sp = sine(v.pitch), cy = cosine(v.yaw), sy = sine(v.yaw);
+    forward[0] = sy * cp, forward[1] = sp, forward[2] = -cy * cp;
+    right[0] = cy, right[1] = 0, right[2] = sy;
+    cross3(up, right, forward);
+}
+
+static void update_camera_matrices(void) {
+    float forward[3], right[3], up[3], view[16], projection[16] = { 0 };
+    camera_axes(forward, right, up);
+    view_matrix(view, v.camera, right, up, forward);
+    const float focal = 1.7320508f;   /* 1 / tan(30 degrees): a 60 degree vertical field of view */
+    projection[0] = focal * (float)v.height / (float)v.width;
+    projection[5] = focal;
+    projection[10] = (FAR + NEAR) / (NEAR - FAR);
+    projection[11] = -1;
+    projection[14] = 2 * FAR * NEAR / (NEAR - FAR);
+
+    memcpy(v.uniforms.previous_view_projection, v.unjittered, sizeof v.unjittered);
+    multiply(v.unjittered, projection, view);
+    if (v.features & ANTI_ALIASING) {   /* a different sub-pixel offset each frame, 16 in a cycle */
+        u32 sample = v.frame_number % 16 + 1;
+        projection[8] = (halton(sample, 2) - 0.5f) * 2.0f / (float)v.width;
+        projection[9] = (halton(sample, 3) - 0.5f) * 2.0f / (float)v.height;
+    }
+    multiply(v.uniforms.view_projection, projection, view);
+    invert(v.uniforms.inverse_view_projection, v.uniforms.view_projection);
+    if (!v.history_valid) memcpy(v.uniforms.previous_view_projection, v.unjittered, sizeof v.unjittered);
+    for (int i = 0; i < 3; i++) v.uniforms.camera[i] = v.camera[i];
+}
+
+static void update_sun(void) {
+    float ce = cosine(v.sun_elevation);
+    float sun[3] = { ce * sine(v.sun_azimuth), sine(v.sun_elevation), ce * cosine(v.sun_azimuth) };
+    for (int i = 0; i < 3; i++) v.uniforms.sun[i] = sun[i];
+
+    /* One orthographic shadow map over the whole scene: crisp for a scene this size, and only redrawn when the sun moves. */
+    float centre[3], radius = 0;
+    for (int i = 0; i < 3; i++) {
+        centre[i] = (v.scene.bounds_min[i] + v.scene.bounds_max[i]) * 0.5f;
+        float half = (v.scene.bounds_max[i] - v.scene.bounds_min[i]) * 0.5f;
+        radius += half * half;
+    }
+    radius = square_root(radius);
+    float forward[3] = { -sun[0], -sun[1], -sun[2] }, up[3] = { 0, 1, 0 }, right[3], eye[3], view[16];
+    if (sun[1] > 0.99f) up[0] = 1, up[1] = 0;
+    cross3(right, forward, up);
+    normalize3(right);
+    cross3(up, right, forward);
+    for (int i = 0; i < 3; i++) eye[i] = centre[i] + sun[i] * radius;
+    view_matrix(view, eye, right, up, forward);
+    float to_texture[16] = { 0.5f / radius, 0, 0, 0, 0, 0.5f / radius, 0, 0, 0, 0, -0.5f / radius, 0, 0.5f, 0.5f, 0, 1 };
+    multiply(v.uniforms.shadow_matrix, to_texture, view);   /* texture coordinates and depth, all in 0..1 */
+    v.sun_changed = 1;
+}
+
+/* ---------------------------------------------------------------- GPU resources */
+
+static u32 program(const char *vertex_stage, const char *fragment_stage) {
+    const char *parts[4] = { "#version 460 core\n#define ", 0, "\n#line 1\n", viewer_glsl };
+    parts[1] = vertex_stage;
+    u32 first = gl_shader(fragment_stage ? GL_VERTEX_SHADER : GL_COMPUTE_SHADER, 4, parts), second = 0;
+    if (fragment_stage) {
+        parts[1] = fragment_stage;
+        second = gl_shader(GL_FRAGMENT_SHADER, 4, parts);
+    }
+    return gl_link(first, second);
+}
+
+static u32 texture(u32 target, u32 format, u32 width, u32 height, u32 levels, u32 filter) {
+    u32 t;
+    gl.GenTextures(1, &t);
+    gl.BindTexture(target, t);
+    gl.TexStorage2D(target, (i32)levels, format, (i32)width, (i32)height);
+    gl.TexParameteri(target, GL_TEXTURE_MIN_FILTER, (i32)(levels > 1 ? GL_LINEAR_MIPMAP_LINEAR : filter));
+    gl.TexParameteri(target, GL_TEXTURE_MAG_FILTER, (i32)filter);
+    gl.TexParameteri(target, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    gl.TexParameteri(target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    gl.TexParameteri(target, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
+    return t;
+}
+
+static u32 target(u32 color_count, const u32 *colors, u32 depth) {
+    static const u32 attachments[4] = { GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT0 + 1, GL_COLOR_ATTACHMENT0 + 2, GL_COLOR_ATTACHMENT0 + 3 };
+    u32 framebuffer;
+    gl.GenFramebuffers(1, &framebuffer);
+    gl.BindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+    for (u32 i = 0; i < color_count; i++) gl.FramebufferTexture2D(GL_FRAMEBUFFER, attachments[i], GL_TEXTURE_2D, colors[i], 0);
+    if (depth) gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, depth, 0);
+    gl.DrawBuffers((i32)color_count, attachments);
+    if (gl.CheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) fail("OpenGL framebuffer is incomplete");
+    return framebuffer;
+}
+
+static void bind(u32 unit, u32 kind, u32 t) {
+    gl.ActiveTexture(GL_TEXTURE0 + unit);
+    gl.BindTexture(kind, t);
+}
+
+static u32 solid_texture(u8 r, u8 g, u8 b) {
+    u8 pixel[4] = { r, g, b, 255 };
+    u32 t = texture(GL_TEXTURE_2D, GL_RGBA8, 1, 1, 1, GL_NEAREST);
+    gl.TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+    return t;
+}
+
+static void upload_scene(void) {
+    Scene *s = &v.scene;
+    gl.GenVertexArrays(1, &v.vertex_array);
+    gl.BindVertexArray(v.vertex_array);
+    gl.GenBuffers(1, &v.vertex_buffer);
+    gl.BindBuffer(GL_ARRAY_BUFFER, v.vertex_buffer);
+    gl.BufferData(GL_ARRAY_BUFFER, (i64)s->vertex_count * (i64)sizeof(SceneVertex), s->vertices, GL_STATIC_DRAW);
+    gl.VertexAttribPointer(0, 3, GL_FLOAT, 0, sizeof(SceneVertex), (const void *)0);
+    gl.VertexAttribPointer(1, 3, GL_FLOAT, 0, sizeof(SceneVertex), (const void *)12);
+    gl.VertexAttribPointer(2, 2, GL_FLOAT, 0, sizeof(SceneVertex), (const void *)24);
+    for (u32 i = 0; i < 3; i++) gl.EnableVertexAttribArray(i);
+    gl.GenBuffers(1, &v.index_buffer);
+    gl.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, v.index_buffer);
+    gl.BufferData(GL_ELEMENT_ARRAY_BUFFER, (i64)s->index_count * 4, s->indices, GL_STATIC_DRAW);
+
+    v.image_textures = allocate_memory(s->image_count * 4 + 4);
+    for (u32 i = 0; i < s->image_count; i++) {
+        Image *image = &s->images[i];
+        u32 levels = 1;
+        while ((image->width | image->height) >> levels) levels++;
+        u32 t = texture(GL_TEXTURE_2D, image->srgb ? GL_SRGB8_ALPHA8 : GL_RGBA8, image->width, image->height, levels, GL_LINEAR);
+        gl.TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (i32)image->width, (i32)image->height, GL_RGBA, GL_UNSIGNED_BYTE, image->pixels);
+        gl.GenerateMipmap(GL_TEXTURE_2D);
+        gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+        gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+        gl.TexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY, 16.0f);
+        v.image_textures[i] = t;
+        release_memory(image->pixels, (u64)image->width * image->height * 4);
+    }
+    v.white_texture = solid_texture(255, 255, 255);
+    v.flat_normal_texture = solid_texture(128, 128, 255);
+}
+
+static void create_targets(void) {
+    u32 w = v.width, h = v.height;
+    v.shadow_map = texture(GL_TEXTURE_2D, GL_DEPTH_COMPONENT32F, SHADOW_SIZE, SHADOW_SIZE, 1, GL_LINEAR);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
+    v.shadow_target = target(0, 0, v.shadow_map);
+
+    v.sky_cube = texture(GL_TEXTURE_CUBE_MAP, GL_RGBA16F, SKY_SIZE, SKY_SIZE, 8, GL_LINEAR);
+    v.specular_cube = texture(GL_TEXTURE_CUBE_MAP, GL_RGBA16F, SKY_SIZE, SKY_SIZE, SPECULAR_LEVELS, GL_LINEAR);
+    gl.GenFramebuffers(1, &v.scratch_target);
+
+    v.albedo = texture(GL_TEXTURE_2D, GL_SRGB8_ALPHA8, w, h, 1, GL_NEAREST);
+    v.normal = texture(GL_TEXTURE_2D, GL_RGBA16F, w, h, 1, GL_NEAREST);
+    v.depth = texture(GL_TEXTURE_2D, GL_DEPTH_COMPONENT32F, w, h, 1, GL_NEAREST);
+    u32 gbuffer[2] = { v.albedo, v.normal };
+    v.gbuffer_target = target(2, gbuffer, v.depth);
+    v.occlusion = texture(GL_TEXTURE_2D, GL_R8, w, h, 1, GL_NEAREST);
+    v.occlusion_target = target(1, &v.occlusion, 0);
+    v.lit = texture(GL_TEXTURE_2D, GL_RGBA16F, w, h, 1, GL_NEAREST);
+    v.lit_target = target(1, &v.lit, 0);
+    for (int i = 0; i < 2; i++) {
+        v.history[i] = texture(GL_TEXTURE_2D, GL_RGBA16F, w, h, 1, GL_LINEAR);
+        v.history_target[i] = target(1, &v.history[i], 0);
+    }
+    for (int i = 0; i < BLOOM_LEVELS; i++) {
+        v.bloom[i] = texture(GL_TEXTURE_2D, GL_R11F_G11F_B10F, w >> (i + 1), h >> (i + 1), 1, GL_LINEAR);
+        v.bloom_target[i] = target(1, &v.bloom[i], 0);
+    }
+    v.output = texture(GL_TEXTURE_2D, GL_RGBA8, w, h, 1, GL_NEAREST);
+    v.output_target = target(1, &v.output, 0);
+
+    gl.GenBuffers(1, &v.uniform_buffer);
+    gl.BindBuffer(GL_UNIFORM_BUFFER, v.uniform_buffer);
+    gl.BufferData(GL_UNIFORM_BUFFER, sizeof(FrameUniforms), 0, GL_DYNAMIC_DRAW);
+    gl.BindBufferBase(GL_UNIFORM_BUFFER, 0, v.uniform_buffer);
+    float exposure = 1;
+    gl.GenBuffers(1, &v.exposure_buffer);
+    gl.BindBuffer(GL_SHADER_STORAGE_BUFFER, v.exposure_buffer);
+    gl.BufferData(GL_SHADER_STORAGE_BUFFER, 4, &exposure, GL_DYNAMIC_DRAW);
+    gl.BindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, v.exposure_buffer);
+    gl.GenBuffers(2, v.readback);
+    for (int i = 0; i < 2; i++) {
+        gl.BindBuffer(GL_PIXEL_PACK_BUFFER, v.readback[i]);
+        gl.BufferData(GL_PIXEL_PACK_BUFFER, (i64)w * h * 4, 0, GL_STREAM_READ);
+    }
+    gl.BindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+}
+
+static void create_programs(void) {
+    v.shadow_program = program("SCENE_VERTEX", "SHADOW_FRAGMENT");
+    v.gbuffer_program = program("SCENE_VERTEX", "GBUFFER_FRAGMENT");
+    v.sky_program = program("FULLSCREEN_VERTEX", "SKY_FRAGMENT");
+    v.specular_program = program("FULLSCREEN_VERTEX", "SPECULAR_FILTER_FRAGMENT");
+    v.occlusion_program = program("FULLSCREEN_VERTEX", "AMBIENT_OCCLUSION_FRAGMENT");
+    v.lighting_program = program("FULLSCREEN_VERTEX", "LIGHTING_FRAGMENT");
+    v.anti_aliasing_program = program("FULLSCREEN_VERTEX", "ANTI_ALIASING_FRAGMENT");
+    v.bloom_down_program = program("FULLSCREEN_VERTEX", "BLOOM_DOWN_FRAGMENT");
+    v.bloom_up_program = program("FULLSCREEN_VERTEX", "BLOOM_UP_FRAGMENT");
+    v.exposure_program = program("EXPOSURE_COMPUTE", 0);
+    v.final_program = program("FULLSCREEN_VERTEX", "FINAL_FRAGMENT");
+}
+
+/* ---------------------------------------------------------------- passes */
+
+static void draw_scene(int shadow_pass) {
+    Scene *s = &v.scene;
+    for (u32 i = 0; i < s->primitive_count; i++) {
+        const Primitive *p = &s->primitives[i];
+        const Material *m = &s->materials[p->material];
+        if (!shadow_pass || m->alpha_mask) {
+            bind(0, GL_TEXTURE_2D, m->base_color >= 0 ? v.image_textures[m->base_color] : v.white_texture);
+            bind(1, GL_TEXTURE_2D, m->normal >= 0 ? v.image_textures[m->normal] : v.flat_normal_texture);
+            bind(2, GL_TEXTURE_2D, m->metallic_roughness >= 0 ? v.image_textures[m->metallic_roughness] : v.white_texture);
+        }
+        gl.Uniform4f(1, m->base_color_factor[0], m->base_color_factor[1], m->base_color_factor[2], m->base_color_factor[3]);
+        gl.Uniform3f(2, m->metallic, m->roughness, m->alpha_mask ? m->alpha_cutoff : 0.0f);
+        gl.DrawElements(GL_TRIANGLES, (i32)p->index_count, GL_UNSIGNED_INT, (const void *)((u64)p->first_index * 4));
+    }
+}
+
+static void fullscreen(u32 framebuffer, u32 width, u32 height) {
+    gl.BindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+    gl.Viewport(0, 0, (i32)width, (i32)height);
+    gl.DrawArrays(GL_TRIANGLES, 0, 3);
+}
+
+static void cube_face(u32 cube, u32 face, u32 level) {
+    gl.BindFramebuffer(GL_FRAMEBUFFER, v.scratch_target);
+    gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_CUBE_MAP_POSITIVE_X + face, cube, (i32)level);
+    gl.Viewport(0, 0, SKY_SIZE >> level, SKY_SIZE >> level);
+    gl.Uniform1i(0, (i32)face);
+    gl.DrawArrays(GL_TRIANGLES, 0, 3);
+}
+
+static void render_sun_dependent(void) {   /* the sky, its reflections and the shadow map */
+    gl.UseProgram(v.sky_program);
+    for (u32 face = 0; face < 6; face++) cube_face(v.sky_cube, face, 0);
+    bind(0, GL_TEXTURE_CUBE_MAP, v.sky_cube);
+    gl.GenerateMipmap(GL_TEXTURE_CUBE_MAP);
+    gl.UseProgram(v.specular_program);
+    for (u32 level = 0; level < SPECULAR_LEVELS; level++) {
+        gl.Uniform1f(1, (float)level / (SPECULAR_LEVELS - 1));
+        for (u32 face = 0; face < 6; face++) cube_face(v.specular_cube, face, level);
+    }
+
+    gl.BindFramebuffer(GL_FRAMEBUFFER, v.shadow_target);
+    gl.Viewport(0, 0, SHADOW_SIZE, SHADOW_SIZE);
+    gl.Enable(GL_DEPTH_TEST);
+    gl.DepthFunc(GL_LESS);
+    gl.Clear(GL_DEPTH_BUFFER_BIT);
+    gl.Enable(GL_POLYGON_OFFSET_FILL);
+    gl.PolygonOffset(1.5f, 2.0f);
+    gl.UseProgram(v.shadow_program);
+    float shadow_transform[16], from_texture[16] = { 2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 2, 0, -1, -1, -1, 1 };
+    multiply(shadow_transform, from_texture, v.uniforms.shadow_matrix);   /* back from 0..1 to clip space */
+    gl.UniformMatrix4fv(0, 1, 0, shadow_transform);
+    draw_scene(1);
+    gl.Disable(GL_POLYGON_OFFSET_FILL);
+    gl.Disable(GL_DEPTH_TEST);
+    v.sun_changed = 0;
+    v.history_valid = 0;
+}
+
+static void render_frame(float seconds) {
+    update_camera_matrices();
+    v.uniforms.camera[3] = seconds;
+    v.uniforms.resolution[0] = (float)v.width;
+    v.uniforms.resolution[1] = (float)v.height;
+    v.uniforms.resolution[2] = 1.0f / (float)v.width;
+    v.uniforms.resolution[3] = 1.0f / (float)v.height;
+    v.uniforms.options[0] = v.features;
+    v.uniforms.options[1] = v.frame_number;
+    gl.BindBuffer(GL_UNIFORM_BUFFER, v.uniform_buffer);
+    gl.BufferSubData(GL_UNIFORM_BUFFER, 0, sizeof v.uniforms, &v.uniforms);
+    if (v.sun_changed) render_sun_dependent();
+
+    gl.BindFramebuffer(GL_FRAMEBUFFER, v.gbuffer_target);
+    gl.Viewport(0, 0, (i32)v.width, (i32)v.height);
+    gl.Enable(GL_DEPTH_TEST);
+    gl.DepthFunc(GL_LESS);
+    gl.ClearColor(0, 0, 0, 0);
+    gl.Clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    gl.UseProgram(v.gbuffer_program);
+    gl.UniformMatrix4fv(0, 1, 0, v.uniforms.view_projection);
+    draw_scene(0);
+    gl.Disable(GL_DEPTH_TEST);
+
+    gl.UseProgram(v.occlusion_program);
+    bind(0, GL_TEXTURE_2D, v.depth);
+    bind(1, GL_TEXTURE_2D, v.normal);
+    fullscreen(v.occlusion_target, v.width, v.height);
+
+    gl.UseProgram(v.lighting_program);
+    bind(0, GL_TEXTURE_2D, v.albedo);
+    bind(1, GL_TEXTURE_2D, v.normal);
+    bind(2, GL_TEXTURE_2D, v.depth);
+    bind(3, GL_TEXTURE_2D, v.occlusion);
+    bind(4, GL_TEXTURE_CUBE_MAP, v.specular_cube);
+    bind(5, GL_TEXTURE_2D, v.shadow_map);
+    fullscreen(v.lit_target, v.width, v.height);
+
+    u32 current = v.frame_number & 1;
+    gl.UseProgram(v.anti_aliasing_program);
+    gl.Uniform1i(0, v.history_valid);
+    bind(0, GL_TEXTURE_2D, v.lit);
+    bind(1, GL_TEXTURE_2D, v.history[current ^ 1]);
+    bind(2, GL_TEXTURE_2D, v.depth);
+    fullscreen(v.history_target[current], v.width, v.height);
+    v.history_valid = 1;
+
+    gl.UseProgram(v.bloom_down_program);
+    for (int i = 0; i < BLOOM_LEVELS; i++) {
+        gl.Uniform1i(0, i == 0);
+        bind(0, GL_TEXTURE_2D, i == 0 ? v.history[current] : v.bloom[i - 1]);
+        fullscreen(v.bloom_target[i], v.width >> (i + 1), v.height >> (i + 1));
+    }
+    gl.UseProgram(v.bloom_up_program);
+    gl.Enable(GL_BLEND);
+    gl.BlendFunc(GL_ONE, GL_ONE);
+    for (int i = BLOOM_LEVELS - 1; i > 0; i--) {
+        bind(0, GL_TEXTURE_2D, v.bloom[i]);
+        fullscreen(v.bloom_target[i - 1], v.width >> i, v.height >> i);
+    }
+    gl.Disable(GL_BLEND);
+
+    gl.UseProgram(v.exposure_program);
+    gl.Uniform1f(0, v.exposure_adaptation);
+    bind(0, GL_TEXTURE_2D, v.bloom[3]);
+    gl.DispatchCompute(1, 1, 1);
+    gl.MemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+
+    gl.UseProgram(v.final_program);
+    bind(0, GL_TEXTURE_2D, v.history[current]);
+    bind(1, GL_TEXTURE_2D, v.bloom[0]);
+    fullscreen(v.output_target, v.width, v.height);
+    v.frame_number++;
+}
+
+/* Starts copying the finished frame to the CPU; returns the previous frame's pixels (or 0), whose copy is done by now. */
+static const u32 *read_frame(int wait_for_this_frame) {
+    u32 slot = v.frame_number & 1;
+    gl.BindFramebuffer(GL_FRAMEBUFFER, v.output_target);
+    gl.BindBuffer(GL_PIXEL_PACK_BUFFER, v.readback[slot]);
+    gl.ReadPixels(0, 0, (i32)v.width, (i32)v.height, GL_BGRA, GL_UNSIGNED_BYTE, 0);
+    if (!wait_for_this_frame) {
+        slot ^= 1;
+        if (v.frame_number < 2) return 0;
+        gl.BindBuffer(GL_PIXEL_PACK_BUFFER, v.readback[slot]);
+    }
+    return gl.MapBufferRange(GL_PIXEL_PACK_BUFFER, 0, (i64)v.width * v.height * 4, GL_MAP_READ_BIT);
+}
+
+static void release_frame(void) {
+    gl.UnmapBuffer(GL_PIXEL_PACK_BUFFER);
+    gl.BindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+}
+
+/* ---------------------------------------------------------------- viewing */
+
+typedef struct { float x, y, z, yaw, pitch; } Viewpoint;
+
+static const Viewpoint VIEWPOINTS[] = {   /* for screenshots: along the courtyard, the arcade, and the upper gallery */
+    { -11.0f, 1.7f, -0.3f, 1.5708f, 0.08f },
+    { 8.0f, 1.6f, 3.6f, -1.25f, 0.05f },
+    { -9.5f, 6.2f, -4.0f, 1.2f, -0.12f },
+};
+
+static void place_camera(const Viewpoint *at) {
+    v.camera[0] = at->x, v.camera[1] = at->y, v.camera[2] = at->z, v.yaw = at->yaw, v.pitch = at->pitch;
+    v.history_valid = 0;
+}
+
+static void move_camera(float dt) {
+    float forward[3], right[3], up[3];
+    camera_axes(forward, right, up);
+    float speed = (input.down[KEY_SHIFT] ? 8.0f : 2.5f) * dt;
+    float along = (float)(input.down[KEY_W] - input.down[KEY_S]), side = (float)(input.down[KEY_D] - input.down[KEY_A]);
+    float rise = (float)(input.down[KEY_E] - input.down[KEY_Q]);
+    for (int i = 0; i < 3; i++) v.camera[i] += (forward[i] * along + right[i] * side) * speed;
+    v.camera[1] += rise * speed;
+    v.yaw += input.look_x * 0.004f;
+    v.pitch -= input.look_y * 0.004f;
+    input.look_x = input.look_y = 0;
+    if (v.pitch > 1.5f) v.pitch = 1.5f;
+    if (v.pitch < -1.5f) v.pitch = -1.5f;
+
+    float sun_turn = (float)(input.down[KEY_RIGHT] - input.down[KEY_LEFT]), sun_rise = (float)(input.down[KEY_UP] - input.down[KEY_DOWN]);
+    if (sun_turn != 0 || sun_rise != 0) {
+        v.sun_azimuth += sun_turn * dt * 0.5f;
+        v.sun_elevation += sun_rise * dt * 0.3f;
+        if (v.sun_elevation > 1.5f) v.sun_elevation = 1.5f;
+        if (v.sun_elevation < 0.02f) v.sun_elevation = 0.02f;
+        update_sun();
+    }
+}
+
+static void toggle_features(void) {   /* number keys switch each effect, to see what it adds */
+    static u8 was_down[7];
+    static const u32 FEATURE_FOR_KEY[7] = { 0, SHADOWS, AMBIENT_OCCLUSION, INDIRECT, BLOOM, ANTI_ALIASING, FOG };
+    static const char *const NAMES[7] = { "", "shadows", "ambient occlusion", "indirect light", "bloom", "anti-aliasing", "fog" };
+    for (u32 key = 1; key <= 6; key++) {
+        u8 down = input.down[key + 1];   /* evdev: the 1 key is code 2 */
+        if (down && !was_down[key]) {
+            v.features ^= FEATURE_FOR_KEY[key];
+            v.history_valid = 0;
+            print(NAMES[key]);
+            print(v.features & FEATURE_FOR_KEY[key] ? " on\n" : " off\n");
+        }
+        was_down[key] = down;
+    }
+}
+
+static void save_view(const char *path) {
+    const u32 *pixels = read_frame(1);
+    u32 *rgb = allocate_memory((u64)v.width * v.height * 4);
+    for (u64 i = 0; i < (u64)v.width * v.height; i++) rgb[i] = pixels[i] & 0xFFFFFF;
+    release_frame();
+    save_png(path, rgb, v.width, v.height);
+    release_memory(rgb, (u64)v.width * v.height * 4);
+}
+
+static void print_milliseconds(const char *label, double seconds) {
+    print(label);
+    print_number((u64)(seconds * 1000));
+    print(".");
+    u64 tenths = (u64)(seconds * 10000) % 10;
+    print_number(tenths);
+    print(" ms\n");
+}
+
+int viewer_main(const char *scene_path, int screenshot, int validate) {
+    double start = now_seconds();
+    load_gltf(scene_path, &v.scene);
+    print("Loaded ");
+    print_number(v.scene.index_count / 3);
+    print(" triangles, ");
+    print_number(v.scene.image_count);
+    print(" images in ");
+    print_milliseconds("", now_seconds() - start);
+
+    v.width = screenshot ? 1920 : 1600;
+    v.height = screenshot ? 1080 : 900;
+    if (!gl_context_start(4, 6, validate)) fail("the scene viewer needs OpenGL 4.6");
+    gl.Enable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
+    gl.PixelStorei(GL_PACK_ALIGNMENT, 4);
+    upload_scene();
+    create_targets();
+    create_programs();
+    v.features = SHADOWS | AMBIENT_OCCLUSION | INDIRECT | BLOOM | ANTI_ALIASING | FOG;
+    v.sun_elevation = 1.2f;
+    v.sun_azimuth = 1.2f;
+    update_sun();
+    print_milliseconds("Ready after ", now_seconds() - start);
+
+    if (screenshot) {
+        for (u32 i = 0; i < sizeof VIEWPOINTS / sizeof VIEWPOINTS[0]; i++) {
+            place_camera(&VIEWPOINTS[i]);
+            double frame_start = 0;
+            for (u32 frame = 0; frame < 48; frame++) {   /* let anti-aliasing and exposure settle */
+                v.exposure_adaptation = frame == 0 ? 1.0f : 0.1f;
+                if (frame == 47) gl.Finish(), frame_start = now_seconds();
+                render_frame((float)frame / 30.0f);
+                if (frame == 47) gl.Finish(), print_milliseconds("GPU frame time: ", now_seconds() - frame_start);
+            }
+            char path[64];
+            append_text(append_number(append_text(path, "Scene View "), i + 1), ".png");
+            save_view(path);
+        }
+    } else {
+        window_open("Scratch Engine - Scene Viewer", v.width, v.height);
+        print("WASD move, Q/E down/up, Shift faster, drag to look, arrow keys move the sun,\n"
+              "1-6 switch shadows, ambient occlusion, indirect light, bloom, anti-aliasing, fog. F12 screenshot, Esc quit.\n");
+        place_camera(&VIEWPOINTS[0]);
+        double last = now_seconds(), fps_timer = last;
+        u32 frames = 0, shots = 0;
+        while (window_wait()) {
+            double now = now_seconds();
+            float dt = (float)(now - last);
+            last = now;
+            move_camera(dt > 0.1f ? 0.1f : dt);
+            toggle_features();
+            v.exposure_adaptation = 1.0f - 1.0f / (1.0f + 3.0f * dt);   /* settles in about a second */
+            render_frame((float)(now - start));
+            if (input.screenshot_requested) {
+                input.screenshot_requested = 0;
+                char path[64];
+                append_text(append_number(append_text(path, "Scene Screenshot "), ++shots), ".png");
+                save_view(path);
+            }
+            const u32 *pixels = read_frame(0);
+            if (pixels) {
+                window_present(pixels, v.width, v.height);
+                release_frame();
+            }
+            frames++;
+            if (now - fps_timer >= 1) {
+                print("fps ");
+                print_number(frames);
+                print("\n");
+                frames = 0;
+                fps_timer = now;
+            }
+        }
+    }
+    gl_context_stop();
+    if (validate) {
+        print_number(gl_debug_messages);
+        print(" OpenGL validation messages\n");
+    }
+    return validate && gl_debug_messages ? 1 : 0;
+}

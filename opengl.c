@@ -4,7 +4,7 @@
    renders into its own framebuffer and reads the frame back. The shaders are
    GLSL source text, compiled by the driver as OpenGL requires. */
 
-#include "engine.h"
+#include "gl.h"
 
 typedef void *EGLDisplay, *EGLContext;
 extern EGLDisplay eglGetPlatformDisplay(u32 platform, void *native_display, const i64 *attributes);
@@ -16,68 +16,93 @@ extern u32 eglDestroyContext(EGLDisplay display, EGLContext context);
 extern u32 eglTerminate(EGLDisplay display);
 extern void (*eglGetProcAddress(const char *name))(void);
 
-typedef void (*DebugCallback)(u32 source, u32 type, u32 id, u32 severity, i32 length, const char *message, const void *user);
+GlFunctions gl;
+u32 gl_debug_messages;
+static EGLDisplay display;
+static EGLContext context;
 
-#define GL_FUNCTIONS(X) \
-    X(const u8 *, GetString, (u32)) \
-    X(void, DebugMessageCallback, (DebugCallback, const void *)) \
-    X(void, Enable, (u32)) \
-    X(void, GenFramebuffers, (i32, u32 *)) \
-    X(void, BindFramebuffer, (u32, u32)) \
-    X(void, DeleteFramebuffers, (i32, const u32 *)) \
-    X(void, GenRenderbuffers, (i32, u32 *)) \
-    X(void, BindRenderbuffer, (u32, u32)) \
-    X(void, RenderbufferStorage, (u32, u32, i32, i32)) \
-    X(void, DeleteRenderbuffers, (i32, const u32 *)) \
-    X(void, FramebufferRenderbuffer, (u32, u32, u32, u32)) \
-    X(u32, CheckFramebufferStatus, (u32)) \
-    X(u32, CreateShader, (u32)) \
-    X(void, ShaderSource, (u32, i32, const char *const *, const i32 *)) \
-    X(void, CompileShader, (u32)) \
-    X(void, GetShaderiv, (u32, u32, i32 *)) \
-    X(void, GetShaderInfoLog, (u32, i32, i32 *, char *)) \
-    X(void, DeleteShader, (u32)) \
-    X(u32, CreateProgram, (void)) \
-    X(void, AttachShader, (u32, u32)) \
-    X(void, LinkProgram, (u32)) \
-    X(void, GetProgramiv, (u32, u32, i32 *)) \
-    X(void, GetProgramInfoLog, (u32, i32, i32 *, char *)) \
-    X(void, UseProgram, (u32)) \
-    X(void, DeleteProgram, (u32)) \
-    X(void, GenVertexArrays, (i32, u32 *)) \
-    X(void, BindVertexArray, (u32)) \
-    X(void, DeleteVertexArrays, (i32, const u32 *)) \
-    X(void, GenBuffers, (i32, u32 *)) \
-    X(void, BindBuffer, (u32, u32)) \
-    X(void, BufferData, (u32, i64, const void *, u32)) \
-    X(void, BufferSubData, (u32, i64, i64, const void *)) \
-    X(void, BindBufferBase, (u32, u32, u32)) \
-    X(void, DeleteBuffers, (i32, const u32 *)) \
-    X(void, VertexAttribPointer, (u32, i32, u32, u8, i32, const void *)) \
-    X(void, VertexAttribIPointer, (u32, i32, u32, i32, const void *)) \
-    X(void, EnableVertexAttribArray, (u32)) \
-    X(void, UniformMatrix4fv, (i32, i32, u8, const float *)) \
-    X(void, Viewport, (i32, i32, i32, i32)) \
-    X(void, DepthFunc, (u32)) \
-    X(void, ClearColor, (float, float, float, float)) \
-    X(void, ClearDepthf, (float)) \
-    X(void, Clear, (u32)) \
-    X(void, DrawArrays, (u32, i32, i32)) \
-    X(void, ReadPixels, (i32, i32, i32, i32, u32, u32, void *))
+static void report_message(u32 source, u32 type, u32 id, u32 severity, i32 length, const char *message, const void *user) {
+    (void)source, (void)type, (void)id, (void)length, (void)user;
+    if (severity == GL_DEBUG_SEVERITY_NOTIFICATION) return;   /* informational, not a problem */
+    gl_debug_messages++;
+    print("[opengl debug] ");
+    print(message);
+    print("\n");
+}
 
-#define DECLARE_FUNCTION(result, name, parameters) result (*name) parameters;
-static struct { GL_FUNCTIONS(DECLARE_FUNCTION) } gl;
+int gl_context_start(int major, int minor, int debug) {
+    gl_debug_messages = 0;
+    display = eglGetPlatformDisplay(0x31DD /* EGL_PLATFORM_SURFACELESS_MESA */, 0, 0);
+    if (!display || !eglInitialize(display, 0, 0) || !eglBindAPI(0x30A2 /* EGL_OPENGL_API */)) {
+        print("OpenGL: no headless EGL display available\n");
+        return 0;
+    }
+    const i32 attributes[] = { 0x3098, major, 0x30FB, minor,   /* version */
+                               0x30FD, 1,                      /* core profile */
+                               0x31B0, debug ? 1 : 0,          /* debug context */
+                               0x3038 };
+    context = eglCreateContext(display, 0 /* no config */, 0, attributes);
+    if (!context || !eglMakeCurrent(display, 0, 0, context)) {
+        print("OpenGL: could not create the context\n");
+        eglTerminate(display);
+        return 0;
+    }
 
-enum {
-    GL_TRIANGLES = 4, GL_LEQUAL = 0x0203, GL_CULL_FACE = 0x0B44, GL_DEPTH_TEST = 0x0B71, GL_RENDERER = 0x1F01,
-    GL_UNSIGNED_BYTE = 0x1401, GL_UNSIGNED_INT = 0x1405, GL_FLOAT = 0x1406, GL_RGBA8 = 0x8058, GL_BGRA = 0x80E1,
-    GL_DEBUG_OUTPUT_SYNCHRONOUS = 0x8242, GL_DEBUG_SEVERITY_NOTIFICATION = 0x826B, GL_ARRAY_BUFFER = 0x8892,
-    GL_STREAM_DRAW = 0x88E0, GL_STATIC_DRAW = 0x88E4, GL_FRAGMENT_SHADER = 0x8B30, GL_VERTEX_SHADER = 0x8B31,
-    GL_COMPILE_STATUS = 0x8B81, GL_LINK_STATUS = 0x8B82, GL_DEPTH_COMPONENT32F = 0x8CAC,
-    GL_FRAMEBUFFER_COMPLETE = 0x8CD5, GL_COLOR_ATTACHMENT0 = 0x8CE0, GL_DEPTH_ATTACHMENT = 0x8D00,
-    GL_FRAMEBUFFER = 0x8D40, GL_RENDERBUFFER = 0x8D41, GL_SHADER_STORAGE_BUFFER = 0x90D2, GL_DEBUG_OUTPUT = 0x92E0,
-    GL_COLOR_BUFFER_BIT = 0x4000, GL_DEPTH_BUFFER_BIT = 0x100
-};
+#define LOAD_FUNCTION(result, name, parameters) \
+    if (!(gl.name = (result (*) parameters)eglGetProcAddress("gl" #name))) fail("OpenGL function missing: gl" #name);
+    GL_FUNCTIONS(LOAD_FUNCTION)
+
+    print("OpenGL device: ");
+    print((const char *)gl.GetString(GL_RENDERER));
+    print("\n");
+    if (debug) {
+        gl.Enable(GL_DEBUG_OUTPUT);
+        gl.Enable(GL_DEBUG_OUTPUT_SYNCHRONOUS);
+        gl.DebugMessageCallback(report_message, 0);
+    }
+    return 1;
+}
+
+void gl_context_stop(void) {
+    eglMakeCurrent(display, 0, 0, 0);
+    eglDestroyContext(display, context);
+    eglTerminate(display);
+}
+
+u32 gl_shader(u32 kind, u32 part_count, const char *const *parts) {
+    u32 shader = gl.CreateShader(kind);
+    gl.ShaderSource(shader, (i32)part_count, parts, 0);
+    gl.CompileShader(shader);
+    i32 compiled;
+    gl.GetShaderiv(shader, GL_COMPILE_STATUS, &compiled);
+    if (!compiled) {
+        static char log[8192];
+        gl.GetShaderInfoLog(shader, sizeof log, 0, log);
+        for (u32 i = 0; i + 1 < part_count; i++) print(parts[i]);   /* the stage being built */
+        print("\n");
+        print(log);
+        fail("OpenGL shader did not compile");
+    }
+    return shader;
+}
+
+u32 gl_link(u32 first_shader, u32 second_shader) {
+    u32 program = gl.CreateProgram();
+    gl.AttachShader(program, first_shader);
+    if (second_shader) gl.AttachShader(program, second_shader);
+    gl.LinkProgram(program);
+    gl.DeleteShader(first_shader);
+    if (second_shader) gl.DeleteShader(second_shader);
+    i32 linked;
+    gl.GetProgramiv(program, GL_LINK_STATUS, &linked);
+    if (!linked) {
+        static char log[8192];
+        gl.GetProgramInfoLog(program, sizeof log, 0, log);
+        print(log);
+        fail("OpenGL program did not link");
+    }
+    return program;
+}
 
 #define TEXT(...) #__VA_ARGS__
 #define EXPAND(...) TEXT(__VA_ARGS__)
@@ -113,54 +138,12 @@ static const char *const fragment_source =
     "    color = vec4((kind_color.x == " EXPAND(KIND_SOLID) "u ? rgb(kind_color.y) : lit) * (1.0 / 255.0), 1.0);\n"
     "}\n";
 
-static struct {
-    EGLDisplay display;
-    EGLContext context;
-    u32 framebuffer, renderbuffers[2], program, vertex_array, buffers[2], messages;
-} state;
+static struct { u32 framebuffer, renderbuffers[2], program, vertex_array, buffers[2]; } state;
 
 static u32 readback[RENDER_W * RENDER_H];
 
-static void report_message(u32 source, u32 type, u32 id, u32 severity, i32 length, const char *message, const void *user) {
-    (void)source, (void)type, (void)id, (void)length, (void)user;
-    if (severity == GL_DEBUG_SEVERITY_NOTIFICATION) return;   /* informational, not a problem */
-    state.messages++;
-    print("[opengl debug] ");
-    print(message);
-    print("\n");
-}
-
-static u32 compile(u32 kind, const char *source) {
-    u32 shader = gl.CreateShader(kind);
-    gl.ShaderSource(shader, 1, &source, 0);
-    gl.CompileShader(shader);
-    i32 compiled;
-    gl.GetShaderiv(shader, GL_COMPILE_STATUS, &compiled);
-    if (!compiled) {
-        char log[2048];
-        gl.GetShaderInfoLog(shader, sizeof log, 0, log);
-        print(log);
-        fail("OpenGL shader did not compile");
-    }
-    return shader;
-}
-
 static void create_program(void) {
-    u32 vertex = compile(GL_VERTEX_SHADER, vertex_source), fragment = compile(GL_FRAGMENT_SHADER, fragment_source);
-    state.program = gl.CreateProgram();
-    gl.AttachShader(state.program, vertex);
-    gl.AttachShader(state.program, fragment);
-    gl.LinkProgram(state.program);
-    gl.DeleteShader(vertex);
-    gl.DeleteShader(fragment);
-    i32 linked;
-    gl.GetProgramiv(state.program, GL_LINK_STATUS, &linked);
-    if (!linked) {
-        char log[2048];
-        gl.GetProgramInfoLog(state.program, sizeof log, 0, log);
-        print(log);
-        fail("OpenGL program did not link");
-    }
+    state.program = gl_link(gl_shader(GL_VERTEX_SHADER, 1, &vertex_source), gl_shader(GL_FRAGMENT_SHADER, 1, &fragment_source));
     gl.UseProgram(state.program);
 }
 
@@ -195,34 +178,7 @@ static void create_buffers(void) {
 
 static int opengl_start(int validate) {
     state = (__typeof__(state)){ 0 };
-    state.display = eglGetPlatformDisplay(0x31DD /* EGL_PLATFORM_SURFACELESS_MESA */, 0, 0);
-    if (!state.display || !eglInitialize(state.display, 0, 0) || !eglBindAPI(0x30A2 /* EGL_OPENGL_API */)) {
-        print("OpenGL: no headless EGL display available\n");
-        return 0;
-    }
-    const i32 attributes[] = { 0x3098, 4, 0x30FB, 3,      /* version 4.3 */
-                               0x30FD, 1,                 /* core profile */
-                               0x31B0, validate ? 1 : 0,  /* debug context */
-                               0x3038 };
-    state.context = eglCreateContext(state.display, 0 /* no config */, 0, attributes);
-    if (!state.context || !eglMakeCurrent(state.display, 0, 0, state.context)) {
-        print("OpenGL: could not create a 4.3 core context\n");
-        eglTerminate(state.display);
-        return 0;
-    }
-
-#define LOAD_FUNCTION(result, name, parameters) \
-    if (!(gl.name = (result (*) parameters)eglGetProcAddress("gl" #name))) fail("OpenGL function missing: gl" #name);
-    GL_FUNCTIONS(LOAD_FUNCTION)
-
-    print("OpenGL device: ");
-    print((const char *)gl.GetString(GL_RENDERER));
-    print("\n");
-    if (validate) {
-        gl.Enable(GL_DEBUG_OUTPUT);
-        gl.Enable(GL_DEBUG_OUTPUT_SYNCHRONOUS);
-        gl.DebugMessageCallback(report_message, 0);
-    }
+    if (!gl_context_start(4, 3, validate)) return 0;
     create_framebuffer();
     create_program();
     create_buffers();
@@ -261,10 +217,8 @@ static u32 opengl_stop(void) {
     gl.DeleteProgram(state.program);
     gl.DeleteRenderbuffers(2, state.renderbuffers);
     gl.DeleteFramebuffers(1, &state.framebuffer);
-    eglMakeCurrent(state.display, 0, 0, 0);
-    eglDestroyContext(state.display, state.context);
-    eglTerminate(state.display);
-    return state.messages;
+    gl_context_stop();
+    return gl_debug_messages;
 }
 
 const Backend opengl_backend = { "OpenGL", opengl_start, opengl_draw, opengl_stop };

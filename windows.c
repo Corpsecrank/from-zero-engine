@@ -15,6 +15,8 @@ __declspec(dllimport) void ExitProcess(u32 code);
 __declspec(dllimport) char *GetCommandLineA(void);
 __declspec(dllimport) i32 QueryPerformanceCounter(i64 *count);
 __declspec(dllimport) i32 QueryPerformanceFrequency(i64 *frequency);
+__declspec(dllimport) void *VirtualAlloc(void *address, u64 size, u32 type, u32 protection);
+__declspec(dllimport) i32 VirtualFree(void *address, u64 size, u32 type);
 
 int _fltused;   /* the Microsoft toolchain expects this symbol in any program that uses floating point */
 
@@ -36,6 +38,17 @@ int write_file(const char *path, const u8 *bytes, u64 count) {
     return CloseHandle(file) && ok;
 }
 
+void *allocate_memory(u64 size) {
+    void *memory = VirtualAlloc(0, size, 0x3000 /* commit and reserve */, 4 /* read and write */);
+    if (!memory) fail("out of memory");
+    return memory;
+}
+
+void release_memory(void *memory, u64 size) {
+    (void)size;
+    VirtualFree(memory, 0, 0x8000 /* release */);
+}
+
 double now_seconds(void) {
     i64 count, frequency;
     QueryPerformanceCounter(&count);
@@ -48,13 +61,13 @@ void __attribute__((noreturn)) exit_program(int code) {
     for (;;) {}
 }
 
-void window_open(const char *title) {
-    (void)title;
+void window_open(const char *title, u32 width, u32 height) {
+    (void)title, (void)width, (void)height;
     fail("windowed play is not written for Windows yet; use --screenshot or --compare");
 }
 
 int window_wait(void) { return 0; }
-void window_present(const u32 *pixels) { (void)pixels; }
+void window_present(const u32 *pixels, u32 width, u32 height) { (void)pixels, (void)width, (void)height; }
 
 /* Split the command line on spaces outside double quotes; the quotes themselves are dropped. */
 void start(void) {

@@ -10,6 +10,8 @@ extern int open(const char *path, int flags, ...);
 extern int close(int fd);
 extern u64 clock_gettime_nsec_np(u32 clock);
 extern void _exit(int code) __attribute__((noreturn));
+extern void *mmap(void *address, u64 length, int protection, int flags, int fd, i64 offset);
+extern int munmap(void *address, u64 length);
 
 void write_output(int to_error, const char *text, u64 length) { write(to_error ? 2 : 1, text, length); }
 
@@ -25,16 +27,24 @@ int write_file(const char *path, const u8 *bytes, u64 count) {
     return close(fd) == 0 && count == 0;
 }
 
+void *allocate_memory(u64 size) {
+    void *memory = mmap(0, size, 3 /* read, write */, 0x1002 /* private, anonymous */, -1, 0);
+    if (memory == (void *)-1) fail("out of memory");
+    return memory;
+}
+
+void release_memory(void *memory, u64 size) { munmap(memory, size); }
+
 double now_seconds(void) { return (double)clock_gettime_nsec_np(4 /* CLOCK_MONOTONIC_RAW */) * 1e-9; }
 
 void __attribute__((noreturn)) exit_program(int code) { _exit(code); }
 
-void window_open(const char *title) {
-    (void)title;
+void window_open(const char *title, u32 width, u32 height) {
+    (void)title, (void)width, (void)height;
     fail("windowed play is not written for macOS yet; use --screenshot or --compare");
 }
 
 int window_wait(void) { return 0; }
-void window_present(const u32 *pixels) { (void)pixels; }
+void window_present(const u32 *pixels, u32 width, u32 height) { (void)pixels, (void)width, (void)height; }
 
 int main(int argument_count, char **arguments) { return engine_main(argument_count, arguments); }

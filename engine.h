@@ -51,7 +51,7 @@ typedef struct {
 #define VALIDATION_UNAVAILABLE 0xFFFFFFFFu   /* this machine has no validation layer for the API */
 
 /* Key codes follow Linux evdev numbering; other platforms translate to them. */
-enum { KEY_ESC = 1, KEY_W = 17, KEY_A = 30, KEY_S = 31, KEY_D = 32, KEY_SHIFT = 42,
+enum { KEY_ESC = 1, KEY_Q = 16, KEY_W = 17, KEY_E = 18, KEY_A = 30, KEY_S = 31, KEY_D = 32, KEY_SHIFT = 42,
        KEY_SPACE = 57, KEY_F12 = 88, KEY_UP = 103, KEY_LEFT = 105, KEY_RIGHT = 106, KEY_DOWN = 108 };
 
 typedef struct {
@@ -68,9 +68,12 @@ void write_output(int to_error, const char *text, u64 length);
 int write_file(const char *path, const u8 *bytes, u64 count);
 double now_seconds(void);
 void __attribute__((noreturn)) exit_program(int code);
-void window_open(const char *title);
+void window_open(const char *title, u32 width, u32 height);
 int window_wait(void);                 /* 0 once the player has quit */
-void window_present(const u32 *pixels);
+void window_present(const u32 *pixels, u32 width, u32 height);   /* window size must be a whole multiple */
+void *read_file(const char *path, u64 *size);   /* Linux only so far, like the scene viewer that needs it */
+void *allocate_memory(u64 size);                /* zeroed */
+void release_memory(void *memory, u64 size);
 
 /* Supplied by the core (engine.c). */
 int engine_main(int argument_count, char **arguments);
@@ -85,6 +88,10 @@ void print_number(u64 value);
 void __attribute__((noreturn)) fail(const char *reason);
 u64 text_length(const char *text);
 int text_equal(const char *a, const char *b);
+float sine(float angle);
+float cosine(float angle);
+float square_root(float value);
+void save_png(const char *path, const u32 *pixels, u32 width, u32 height);   /* 0xRRGGBB pixels, top row first */
 /* Column-major 4x4 matrices taking world or screen-space vertices to clip space. */
 void frame_matrices(const Frame *frame, ClipConvention convention, float world[16], float screen[16]);
 

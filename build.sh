@@ -9,7 +9,7 @@ LINUX_FLAGS="$FLAGS -nostdlib -fno-pie -no-pie -fno-tree-loop-distribute-pattern
 
 case "$1" in
 gpu)
-    cc $LINUX_FLAGS -DGPU_BACKENDS -o scratch-engine-gpu engine.c linux.c vulkan.c opengl.c \
+    cc $LINUX_FLAGS -DGPU_BACKENDS -o scratch-engine-gpu engine.c linux.c vulkan.c opengl.c loaders.c viewer.c \
        -l:libvulkan.so.1 -l:libEGL.so.1 ;;
 windows)
     command -v lld-link >/dev/null || { echo "The Windows build needs lld-link: sudo apt install lld"; exit 1; }
@@ -18,7 +18,7 @@ windows)
     # Import libraries generated from our own lists of the DLL functions we call.
     printf 'LIBRARY kernel32.dll\nEXPORTS\n' > build/windows/kernel32.def
     printf '%s\n' CloseHandle CreateEventA CreateFileA ExitProcess GetCommandLineA GetStdHandle \
-        QueryPerformanceCounter QueryPerformanceFrequency WaitForSingleObject WriteFile >> build/windows/kernel32.def
+        QueryPerformanceCounter QueryPerformanceFrequency VirtualAlloc VirtualFree WaitForSingleObject WriteFile >> build/windows/kernel32.def
     printf 'LIBRARY d3d12.dll\nEXPORTS\n' > build/windows/d3d12.def
     printf '%s\n' D3D12CreateDevice D3D12GetDebugInterface D3D12SerializeRootSignature >> build/windows/d3d12.def
     for library in kernel32 d3d12; do
