@@ -50,7 +50,7 @@ Each frame, all built from published work (cited in `viewer.glsl`):
 | Volumetric fog | ray-marched through the shadow map, height falloff (Hillaire 2015) |
 | Anti-aliasing | temporal, jittered, variance clipping, sample reconstruction (Karis 2014) |
 | Bloom | 13-tap down, tent up (Jimenez 2014) |
-| Water | a stone pool the viewer adds to the courtyard; summed travelling waves for ripples, mirrored by the reflections above |
+| Water | a stone fountain the viewer adds to the courtyard: 3,000 GPU droplets on ballistic paths, rings where they land, ripples from summed travelling waves, mirrored by the reflections above |
 | Exposure, tone | metered auto exposure; ACES filmic (Hill's fit) |
 
 About 10 ms a frame at 1080p on an RX 580, zero OpenGL debug messages.

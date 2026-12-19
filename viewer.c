@@ -36,6 +36,7 @@ static struct {
     u32 vertex_array, vertex_buffer, index_buffer, uniform_buffer, exposure_buffer, readback[2];
     u32 *image_textures, white_texture, flat_normal_texture;
     u32 fog_program, fog, fog_target;
+    u32 spray_program;
     u32 shadow_program, gbuffer_program, sky_program, specular_program, occlusion_program, lighting_program;
     u32 anti_aliasing_program, bloom_down_program, bloom_up_program, exposure_program, final_program;
     u32 material_color_program, probe_trace_program, probe_irradiance_program, probe_distance_program;
@@ -397,6 +398,7 @@ static void random_rotation(float out[16]) {   /* a uniformly random rotation, f
 static void create_programs(void) {
     v.shadow_program = program("SCENE_VERTEX", "SHADOW_FRAGMENT");
     v.gbuffer_program = program("SCENE_VERTEX", "GBUFFER_FRAGMENT");
+    v.spray_program = program("SPRAY_VERTEX", "SPRAY_FRAGMENT");
     v.sky_program = program("FULLSCREEN_VERTEX", "SKY_FRAGMENT");
     v.specular_program = program("FULLSCREEN_VERTEX", "SPECULAR_FILTER_FRAGMENT");
     v.occlusion_program = program("FULLSCREEN_VERTEX", "AMBIENT_OCCLUSION_FRAGMENT");
@@ -527,6 +529,8 @@ static void render_frame(float seconds) {
     gl.UseProgram(v.gbuffer_program);
     gl.UniformMatrix4fv(0, 1, 0, v.uniforms.view_projection);
     draw_scene(0);
+    gl.UseProgram(v.spray_program);
+    gl.DrawArraysInstanced(GL_TRIANGLES, 0, 6, 3000);   /* 3000 droplets, each a streak of two triangles */
     gl.Disable(GL_DEPTH_TEST);
 
     gl.UseProgram(v.occlusion_program);
@@ -751,13 +755,13 @@ static void add_pool(Scene *s) {
     grow((void **)&s->materials, (u64)s->material_count * sizeof(Material), (u64)(s->material_count + 1) * sizeof(Material));
 
     /* down the middle of the courtyard, clear of the plant pots on either side */
-    const float x0 = -2.7f, x1 = 1.7f, z0 = -1.1f, z1 = 0.6f, rim = 0.45f, wall = 0.22f, water = 0.36f;
+    const float x0 = -2.7f, x1 = 1.7f, z0 = -1.1f, z1 = 0.6f, rim = 0.45f, wall = 0.22f, water = 0.36f;   /* WATER_LEVEL in viewer.glsl */
     const float boxes[POOL_BOXES][2][3] = {
         { { x0, 0, z0 }, { x1, rim, z0 + wall } },
         { { x0, 0, z1 - wall }, { x1, rim, z1 } },
         { { x0, 0, z0 + wall }, { x0 + wall, rim, z1 - wall } },
         { { x1 - wall, 0, z0 + wall }, { x1, rim, z1 - wall } },
-        { { -0.6f, 0, -0.4f }, { -0.4f, 1.1f, -0.1f } },   /* a plinth standing in the water */
+        { { -0.6f, 0, -0.4f }, { -0.4f, 1.1f, -0.1f } },   /* a plinth standing in the water; SPOUT in viewer.glsl is its top */
     };
     Primitive *basin = &s->primitives[s->primitive_count++];
     basin->first_index = s->index_count;

@@ -33,6 +33,8 @@ layout(std140, binding = 0) uniform FrameUniforms {
 };
 
 const float PI = 3.14159265;
+const vec3 SPOUT = vec3(-0.5, 1.1, -0.25);   /* top of the plinth add_pool puts in the water */
+const float WATER_LEVEL = 0.36;
 const uint SHADOWS = 1u, AMBIENT_OCCLUSION = 2u, INDIRECT = 4u, BLOOM = 8u, ANTI_ALIASING = 16u, FOG = 32u, REFLECTIONS = 64u;
 bool enabled(uint feature) { return (options.x & feature) != 0u; }
 
@@ -233,6 +235,55 @@ void main() {
 }
 #endif
 
+#ifdef SPRAY_VERTEX
+/* The fountain's droplets. Each one's flight follows from the time alone: thrown up from the
+   spout with its own speed and direction, falling under gravity until it meets the water,
+   then thrown again. Drawn as small camera-facing streaks along its velocity. */
+out vec3 world_position;
+out vec2 corner;
+out vec3 facing, across;
+uint scramble(uint x) { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16; return x; }
+float random(uint droplet, uint salt) { return float(scramble(droplet * 4u + salt) & 0xFFFFu) / 65535.0; }
+void main() {
+    uint droplet = uint(gl_InstanceID);
+    float angle = random(droplet, 0u) * 2.0 * PI;
+    float up = mix(2.1, 2.7, random(droplet, 1u)), out_speed = mix(0.3, 0.6, random(droplet, 2u));
+    vec3 velocity0 = vec3(cos(angle) * out_speed, up, sin(angle) * out_speed);
+    float drop = SPOUT.y - WATER_LEVEL, g = 9.81;
+    float flight = (up + sqrt(up * up + 2.0 * g * drop)) / g;   /* until it reaches the water */
+    float t = mod(camera.w + random(droplet, 3u) * flight, flight);
+    vec3 centre = SPOUT + velocity0 * t + vec3(0.0, -0.5 * g * t * t, 0.0);
+    vec3 velocity = velocity0 + vec3(0.0, -g * t, 0.0);
+
+    const vec2 CORNERS[6] = vec2[6](vec2(-1, -1), vec2(1, -1), vec2(1, 1), vec2(-1, -1), vec2(1, 1), vec2(-1, 1));
+    corner = CORNERS[gl_VertexID];
+    facing = normalize(camera.xyz - centre);
+    vec3 along = velocity - facing * dot(velocity, facing);   /* velocity as seen from the camera */
+    float speed = length(along);
+    along = speed > 1e-3 ? along / speed : vec3(0.0, 1.0, 0.0);
+    across = normalize(cross(along, facing));
+    float radius = 0.003, length_half = radius + speed * 0.012;   /* stretched by its motion over a frame or so */
+    world_position = centre + across * corner.x * radius + along * corner.y * length_half;
+    gl_Position = view_projection * vec4(world_position, 1.0);
+}
+#endif
+
+#ifdef SPRAY_FRAGMENT
+in vec3 world_position;
+in vec2 corner;
+in vec3 facing, across;
+layout(location = 0) out vec4 out_albedo_metallic;
+layout(location = 1) out vec4 out_normal_roughness;
+void main() {
+    if (dot(corner, corner) > 1.0) discard;   /* a rounded streak */
+    /* spray is mostly see-through: drawn in some pixels each frame, the anti-aliasing blends it */
+    if (pixel_noise(gl_FragCoord.xy + 53.0) > 0.4) discard;
+    vec3 n = normalize(facing * sqrt(1.0 - corner.x * corner.x) + across * corner.x);   /* curved across, like a falling drop */
+    out_albedo_metallic = vec4(0.55, 0.6, 0.62, 0.0);   /* aerated water scatters light: it reads white */
+    out_normal_roughness = vec4(n, 0.15);
+}
+#endif
+
 #ifdef FULLSCREEN_VERTEX
 out vec2 uv;
 void main() {   /* one triangle that covers the screen */
@@ -281,6 +332,10 @@ vec3 water_normal(vec2 p, float time) {
         float k = WAVES[i].z, amplitude = 0.012 / k;
         slope += direction * k * amplitude * cos(dot(direction, p) * k - time * WAVES[i].w);
     }
+    /* rings spreading from where the spray lands around the plinth */
+    vec2 from_spout = p - SPOUT.xz;
+    float r = length(from_spout), envelope = smoothstep(0.12, 0.3, r) * exp(-max(r - 0.3, 0.0) * 2.5);
+    slope += from_spout / max(r, 1e-4) * envelope * 0.12 * cos(r * 45.0 - time * 7.0);
     return normalize(vec3(-slope.x, 1.0, -slope.y));
 }
 

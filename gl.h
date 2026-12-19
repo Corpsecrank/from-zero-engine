@@ -65,6 +65,7 @@ typedef void (*DebugCallback)(u32 source, u32 type, u32 id, u32 severity, i32 le
     X(void, ClearDepthf, (float)) \
     X(void, Clear, (u32)) \
     X(void, DrawArrays, (u32, i32, i32)) \
+    X(void, DrawArraysInstanced, (u32, i32, i32, i32)) \
     X(void, DrawElements, (u32, i32, u32, const void *)) \
     X(void, ReadPixels, (i32, i32, i32, i32, u32, u32, void *)) \
     X(void, PixelStorei, (u32, i32)) \
