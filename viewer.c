@@ -20,7 +20,7 @@ __asm__(".section .rodata\n.global viewer_glsl\n.hidden viewer_glsl\nviewer_glsl
 #define NEAR 0.05f
 #define FAR 200.0f
 
-enum { SHADOWS = 1, AMBIENT_OCCLUSION = 2, INDIRECT = 4, BLOOM = 8, ANTI_ALIASING = 16, FOG = 32 };
+enum { SHADOWS = 1, AMBIENT_OCCLUSION = 2, INDIRECT = 4, BLOOM = 8, ANTI_ALIASING = 16, FOG = 32, REFLECTIONS = 64 };
 
 typedef struct {   /* matches FrameUniforms in viewer.glsl (std140) */
     float view_projection[16], inverse_view_projection[16], previous_view_projection[16], shadow_matrix[16];
@@ -44,7 +44,8 @@ static struct {
     u32 shadow_map, sky_cube, specular_cube, albedo, normal, depth, occlusion, lit, history[2], bloom[BLOOM_LEVELS], output;
     u32 shadow_target, gbuffer_target, occlusion_target, lit_target, history_target[2], bloom_target[BLOOM_LEVELS];
     u32 output_target, scratch_target;
-    u32 shown[3], shown_target[3], shown_count;   /* images the desktop shows straight from the GPU */
+    u32 shown[3], shown_target[3], shown_count;
+    u32 plain_depth_sampler;   /* images the desktop shows straight from the GPU */
     FrameUniforms uniforms;
     float jitter[2];   /* this frame's sample offset, in pixels */
     float camera[3], yaw, pitch, sun_elevation, sun_azimuth, unjittered[16], exposure_adaptation;
@@ -264,6 +265,11 @@ static void create_targets(void) {
     gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
     gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
     v.shadow_target = target(0, 0, v.shadow_map);
+    gl.GenSamplers(1, &v.plain_depth_sampler);   /* reads the shadow map's depths, not comparisons */
+    gl.SamplerParameteri(v.plain_depth_sampler, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    gl.SamplerParameteri(v.plain_depth_sampler, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    gl.SamplerParameteri(v.plain_depth_sampler, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    gl.SamplerParameteri(v.plain_depth_sampler, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 
     v.sky_cube = texture(GL_TEXTURE_CUBE_MAP, GL_RGBA16F, SKY_SIZE, SKY_SIZE, 8, GL_LINEAR);
     v.specular_cube = texture(GL_TEXTURE_CUBE_MAP, GL_RGBA16F, SKY_SIZE, SKY_SIZE, SPECULAR_LEVELS, GL_LINEAR);
@@ -545,9 +551,14 @@ static void render_frame(float seconds) {
     bind(6, GL_TEXTURE_2D, v.irradiance_atlas);
     bind(7, GL_TEXTURE_2D, v.distance_atlas);
     bind(8, GL_TEXTURE_2D, v.fog);
-    fullscreen(v.lit_target, v.width, v.height);
-
+    bind(9, GL_TEXTURE_2D, v.shadow_map);
+    gl.BindSampler(9, v.plain_depth_sampler);
     u32 current = v.frame_number & 1;
+    bind(10, GL_TEXTURE_2D, v.history[current ^ 1]);
+    gl.Uniform1i(0, v.history_valid);
+    fullscreen(v.lit_target, v.width, v.height);
+    gl.BindSampler(9, 0);
+
     gl.UseProgram(v.anti_aliasing_program);
     gl.Uniform1i(0, v.history_valid);
     gl.Uniform3f(1, v.jitter[0], v.jitter[1], 0);   /* geometry moved by minus this, so each sample shows the scene this far over */
@@ -647,10 +658,10 @@ static void move_camera(float dt) {
 }
 
 static void toggle_features(void) {   /* number keys switch each effect, to see what it adds */
-    static u8 was_down[7];
-    static const u32 FEATURE_FOR_KEY[7] = { 0, SHADOWS, AMBIENT_OCCLUSION, INDIRECT, BLOOM, ANTI_ALIASING, FOG };
-    static const char *const NAMES[7] = { "", "shadows", "ambient occlusion", "indirect light", "bloom", "anti-aliasing", "fog" };
-    for (u32 key = 1; key <= 6; key++) {
+    static u8 was_down[8];
+    static const u32 FEATURE_FOR_KEY[8] = { 0, SHADOWS, AMBIENT_OCCLUSION, INDIRECT, BLOOM, ANTI_ALIASING, FOG, REFLECTIONS };
+    static const char *const NAMES[8] = { "", "shadows", "ambient occlusion", "indirect light", "bloom", "anti-aliasing", "fog", "reflections" };
+    for (u32 key = 1; key <= 7; key++) {
         u8 down = input.down[key + 1];   /* evdev: the 1 key is code 2 */
         if (down && !was_down[key]) {
             v.features ^= FEATURE_FOR_KEY[key];
@@ -700,7 +711,7 @@ int viewer_main(const char *scene_path, int screenshot, int validate) {
     create_programs();
     v.random = 0x9E3779B9u;
     create_indirect_lighting();
-    v.features = SHADOWS | AMBIENT_OCCLUSION | INDIRECT | BLOOM | ANTI_ALIASING | FOG;
+    v.features = SHADOWS | AMBIENT_OCCLUSION | INDIRECT | BLOOM | ANTI_ALIASING | FOG | REFLECTIONS;
     v.sun_elevation = 1.2f;
     v.sun_azimuth = 1.2f;
     update_sun();
@@ -748,7 +759,7 @@ int viewer_main(const char *scene_path, int screenshot, int validate) {
         }
         print(v.shown_count ? "Frames go straight from the GPU to the screen\n" : "Frames are copied through the CPU\n");
         print("WASD move, Q/E down/up, Shift faster, drag to look, arrow keys move the sun,\n"
-              "1-6 switch shadows, ambient occlusion, indirect light, bloom, anti-aliasing, fog. F12 screenshot, Esc quit.\n");
+              "1-7 switch shadows, ambient occlusion, indirect light, bloom, anti-aliasing, fog, reflections. F12 screenshot, Esc quit.\n");
         place_camera(&VIEWPOINTS[0]);
         double last = now_seconds(), fps_timer = last;
         float smooth_dt = 1.0f / 60.0f;

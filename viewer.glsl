@@ -33,7 +33,7 @@ layout(std140, binding = 0) uniform FrameUniforms {
 };
 
 const float PI = 3.14159265;
-const uint SHADOWS = 1u, AMBIENT_OCCLUSION = 2u, INDIRECT = 4u, BLOOM = 8u, ANTI_ALIASING = 16u, FOG = 32u;
+const uint SHADOWS = 1u, AMBIENT_OCCLUSION = 2u, INDIRECT = 4u, BLOOM = 8u, ANTI_ALIASING = 16u, FOG = 32u, REFLECTIONS = 64u;
 bool enabled(uint feature) { return (options.x & feature) != 0u; }
 
 /* A per-pixel noise value in 0..1 that changes every frame; anti-aliasing averages it away. */
@@ -404,6 +404,9 @@ layout(binding = 5) uniform sampler2DShadow shadow_map;
 layout(binding = 6) uniform sampler2D irradiance_atlas;
 layout(binding = 7) uniform sampler2D distance_atlas;
 layout(binding = 8) uniform sampler2D fog_map;
+layout(binding = 9) uniform sampler2D shadow_depth;      /* the shadow map again, read as plain depth */
+layout(binding = 10) uniform sampler2D previous_frame;   /* last frame's lit image, for reflections */
+layout(location = 0) uniform int previous_valid;
 in vec2 uv;
 out vec4 color;
 
@@ -414,16 +417,71 @@ vec4 through_fog(vec3 radiance) {
     return vec4(radiance * fog.a + fog.rgb, 1.0);
 }
 
+/* Soft shadows that harden where the caster meets the receiver: find the average depth of
+   the blockers, then filter over the penumbra the sun's disc casts from that far
+   (Fernando, "Percentage-Closer Soft Shadows", 2005). */
+const float SUN_ANGULAR_RADIUS = 0.012;   /* ponytail: about 2.5x the real sun, so the softening reads at a glance */
 float sun_shadow(vec3 p, vec3 n) {
     if (!enabled(SHADOWS)) return 1.0;
     vec4 s = shadow_matrix * vec4(p + n * 0.03, 1.0);   /* pushed off the surface against self-shadowing */
-    float angle = pixel_noise(gl_FragCoord.xy) * 2.0 * PI, lit = 0.0;
-    const int COUNT = 12;
-    for (int i = 0; i < COUNT; i++) {   /* a rotated spiral of filtered depth comparisons */
-        float radius = sqrt((float(i) + 0.5) / float(COUNT)) * 2.5 / 4096.0, a = float(i) * 2.39996 + angle;
-        lit += texture(shadow_map, vec3(s.xy + radius * vec2(cos(a), sin(a)), s.z - 0.0002));
+    float per_metre = length(vec3(shadow_matrix[0][0], shadow_matrix[1][0], shadow_matrix[2][0]));   /* shadow-map units per metre */
+    float angle = pixel_noise(gl_FragCoord.xy) * 2.0 * PI;
+    const int COUNT = 16;
+    float search = 8.0 * SUN_ANGULAR_RADIUS * per_metre;   /* blockers up to 8 m away can shade this point */
+    float blocker_sum = 0.0, blockers = 0.0;
+    for (int i = 0; i < COUNT; i++) {
+        float r = sqrt((float(i) + 0.5) / float(COUNT)) * search, a = float(i) * 2.39996 + angle;
+        float d = textureLod(shadow_depth, s.xy + r * vec2(cos(a), sin(a)), 0.0).r;
+        if (d < s.z - 0.0002) blocker_sum += d, blockers += 1.0;
+    }
+    if (blockers == 0.0) return 1.0;
+    float distance_to_blocker = (s.z - blocker_sum / blockers) / per_metre;
+    float radius = max(distance_to_blocker * SUN_ANGULAR_RADIUS * per_metre, 1.5 / 4096.0);
+    float lit = 0.0;
+    for (int i = 0; i < COUNT; i++) {
+        float r = sqrt((float(i) + 0.5) / float(COUNT)) * radius, a = float(i) * 2.39996 + angle + 1.0;
+        lit += texture(shadow_map, vec3(s.xy + r * vec2(cos(a), sin(a)), s.z - 0.0002));
     }
     return lit / float(COUNT);
+}
+
+float distance_behind(vec3 q, out vec2 screen) {   /* how far q lies behind what the camera sees there; 0 if off screen or sky */
+    vec4 clip = view_projection * vec4(q, 1.0);
+    screen = clip.xy / clip.w * 0.5 + 0.5;
+    if (clip.w <= 0.0 || any(lessThan(screen, vec2(0.0))) || any(greaterThan(screen, vec2(1.0)))) return -1e30;
+    float scene_depth = textureLod(depth_map, screen, 0.0).r;
+    if (scene_depth == 1.0) return -1.0;
+    return distance(camera.xyz, q) - distance(camera.xyz, world_from_depth(screen, scene_depth));
+}
+
+/* Reflections of what is on screen: march the reflected ray against the depth buffer and
+   read last frame's image where it lands, as Unreal does; the sky probe covers the rest
+   (McGuire and Mara, "Efficient GPU Screen-Space Ray Tracing", 2014). */
+vec4 screen_reflection(vec3 p, vec3 r, float roughness) {
+    if (!enabled(REFLECTIONS) || previous_valid == 0 || roughness > 0.3) return vec4(0.0);
+    const int STEPS = 40;
+    float t = 0.05 * (1.0 + pixel_noise(gl_FragCoord.xy + 17.0) * 0.2), previous_t = 0.0;
+    vec2 screen;
+    for (int i = 0; i < STEPS; i++) {
+        float behind = distance_behind(p + r * t, screen);
+        if (behind == -1e30) break;
+        if (behind > 0.0 && behind < 0.15 + t * 0.08) {   /* passed behind a surface, not far: a hit */
+            float low = previous_t, high = t;
+            for (int j = 0; j < 5; j++) {   /* home in on the crossing */
+                float middle = (low + high) * 0.5;
+                if (distance_behind(p + r * middle, screen) > 0.0) high = middle; else low = middle;
+            }
+            vec4 previous = previous_view_projection * vec4(p + r * high, 1.0);
+            vec2 previous_uv = previous.xy / previous.w * 0.5 + 0.5, edge = min(previous_uv, 1.0 - previous_uv);
+            float fade = smoothstep(0.0, 0.08, min(edge.x, edge.y))         /* thin out toward the screen's edges */
+                       * (1.0 - smoothstep(0.1, 0.3, roughness))            /* rougher surfaces use the probes, which blur the room */
+                       * (1.0 - smoothstep(0.75, 1.0, float(i) / float(STEPS)));
+            return vec4(textureLod(previous_frame, previous_uv, 0.0).rgb, fade);
+        }
+        previous_t = t;
+        t *= 1.2;
+    }
+    return vec4(0.0);
 }
 
 vec3 multi_bounce(float visibility, vec3 albedo) {   /* light bounced inside creases makes them less dark */
@@ -461,7 +519,18 @@ void main() {
     vec3 ambient = diffuse_color * irradiance * multi_bounce(visibility, diffuse_color);
     /* Sky reflections dimmed where the probes see less light than open sky, as Unreal does with its lightmaps. */
     float reflection_scale = enabled(INDIRECT) ? clamp(luminance(irradiance) / max(luminance(sky_irradiance), 1e-4), 0.0, 1.0) : 1.0;
-    vec3 reflected = textureLod(sky_specular, reflect(-view, n), roughness * (SPECULAR_LEVELS - 1.0)).rgb * reflection_scale;
+    vec3 mirror = reflect(-view, n);
+    vec3 reflected = textureLod(sky_specular, mirror, roughness * (SPECULAR_LEVELS - 1.0)).rgb * reflection_scale;
+    /* Rougher surfaces reflect a blur of the room, which the probes already hold: their light
+       from around the mirror direction agrees with what the screen-space rays find. */
+    if (enabled(INDIRECT))
+        reflected = mix(reflected, sample_probes(irradiance_atlas, distance_atlas, p, mirror, view), smoothstep(0.1, 0.5, roughness));
+    /* rough surfaces scatter the reflected ray; the anti-aliasing averages the noise away */
+    vec2 spread = (vec2(pixel_noise(gl_FragCoord.xy + 3.0), pixel_noise(gl_FragCoord.xy + 7.0)) - 0.5) * a;
+    vec3 tangent = normalize(cross(abs(mirror.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), mirror));
+    vec3 ray = normalize(mirror + tangent * spread.x + cross(mirror, tangent) * spread.y);
+    vec4 on_screen = screen_reflection(p + n * 0.02, ray, roughness);
+    reflected = mix(reflected, on_screen.rgb, on_screen.a);
     float specular_occlusion = clamp(pow(nv + visibility, exp2(-16.0 * a - 1.0)) - 1.0 + visibility, 0.0, 1.0);
     ambient += reflected * environment_brdf(f0, roughness, nv) * specular_occlusion;
     color = through_fog(direct + ambient);

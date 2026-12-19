@@ -33,8 +33,8 @@ The test scene is the Khronos glTF Sample Assets version of Crytek Sponza
 it is written here: JSON, glTF, PNG (with its own inflate) and baseline JPEG.
 
 WASD move, Q/E down/up, Shift faster, drag to look, arrow keys move the sun,
-1-6 switch shadows, ambient occlusion, bounce light, bloom, anti-aliasing and
-fog to see what each adds, F12 screenshot.
+1-7 switch shadows, ambient occlusion, bounce light, bloom, anti-aliasing,
+fog and reflections to see what each adds, F12 screenshot.
 
 Each frame, all built from published work (cited in `viewer.glsl`):
 
@@ -42,9 +42,9 @@ Each frame, all built from published work (cited in `viewer.glsl`):
 |---|---|
 | Materials | metal/roughness PBR, GGX, Smith, Schlick (Karis, "Real Shading in Unreal Engine 4", 2013) |
 | Normal maps | tangent frames from screen derivatives (Schüler 2013) |
-| Sun shadows | 4096 shadow map, filtered, re-drawn only when the sun moves |
+| Sun shadows | 4096 shadow map, soft with distance from the caster (Fernando, PCSS, 2005), re-drawn only when the sun moves |
 | Sky | physically based atmosphere, Rayleigh, Mie and ozone (Nishita 1993, Bruneton 2008, Hillaire 2020) |
-| Reflections | pre-filtered sky with the split-sum approximation, dimmed by the bounce light as Unreal does |
+| Reflections | screen-space ray march on smooth surfaces (McGuire and Mara 2014), the light probes for rough ones, pre-filtered sky beyond (split-sum) |
 | Bounce light | 2,940 light probes updated by rays traced on the GPU through our own BVH (Majercik et al., DDGI, 2019) |
 | Ambient occlusion | Scalable Ambient Obscurance (McGuire 2012) with multi-bounce (Jimenez 2016) |
 | Volumetric fog | ray-marched through the shadow map, height falloff (Hillaire 2015) |
@@ -54,8 +54,7 @@ Each frame, all built from published work (cited in `viewer.glsl`):
 
 About 10 ms a frame at 1080p on an RX 580, zero OpenGL debug messages.
 Not done yet: the scene viewer runs on OpenGL only; Vulkan, DX12 and Metal
-need a shader compiler of our own first. No screen-space reflections, no local
-lights, no skinned or moving meshes.
+need a shader compiler of our own first. No local lights, no skinned or moving meshes.
 
 ## Proof it uses no libraries
 

@@ -84,7 +84,10 @@ typedef void (*DebugCallback)(u32 source, u32 type, u32 id, u32 severity, i32 le
     X(u32, ClientWaitSync, (void *, u32, u64)) \
     X(void, DeleteSync, (void *)) \
     X(void, Finish, (void)) \
-    X(void, Flush, (void))
+    X(void, Flush, (void)) \
+    X(void, GenSamplers, (i32, u32 *)) \
+    X(void, SamplerParameteri, (u32, u32, i32)) \
+    X(void, BindSampler, (u32, u32))
 
 #define DECLARE_FUNCTION(result, name, parameters) result (*name) parameters;
 typedef struct { GL_FUNCTIONS(DECLARE_FUNCTION) } GlFunctions;
