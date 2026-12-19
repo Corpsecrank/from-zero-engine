@@ -363,7 +363,7 @@ layout(binding = 2) uniform sampler2D irradiance_atlas;
 layout(binding = 3) uniform sampler2D distance_atlas;
 in vec2 uv;
 out vec4 color;   /* light scattered toward the camera; a: how much of what lies behind still shows */
-const float FOG_DENSITY = 0.007, FOG_REACH = 60.0;
+const float FOG_DENSITY = 0.012, FOG_HEIGHT = 5.0, FOG_REACH = 60.0;
 void main() {
     if (!enabled(FOG)) {
         color = vec4(0.0, 0.0, 0.0, 1.0);
@@ -379,12 +379,14 @@ void main() {
     vec3 sun_light = sunlight() * phase;
     vec3 ambient = enabled(INDIRECT) ? sample_probes(irradiance_atlas, distance_atlas, start + direction * distance * 0.5, -direction, -direction)
                                      : vec3(0.0);   /* light bounced into the air, from the probes halfway along */
-    float step_transmittance = exp(-FOG_DENSITY * step_length), transmittance = 1.0;
+    float transmittance = 1.0;
     vec3 scattered = vec3(0.0);
     for (int i = 0; i < STEPS; i++) {
         vec3 p = start + direction * ((float(i) + noise) * step_length);
         vec4 s = shadow_matrix * vec4(p, 1.0);
         float lit = texture(shadow_map, vec3(s.xy, s.z - 0.0005));
+        /* thinner with height, like exponential height fog; ponytail: ground level taken as y = 0 */
+        float step_transmittance = exp(-FOG_DENSITY * exp(-max(p.y, 0.0) / FOG_HEIGHT) * step_length);
         scattered += transmittance * (sun_light * lit + ambient) * (1.0 - step_transmittance);
         transmittance *= step_transmittance;
     }
@@ -623,7 +625,7 @@ void main() {
     }
     vec4 result = weight_sum > 1e-5 ? sum / weight_sum : vec4(0.0);
     ivec2 pixel = probe_tile(index, TILE) + texel;
-    imageStore(atlas, pixel, mix(result, imageLoad(atlas, pixel), first_update != 0 ? 0.0 : 0.85));   /* each probe updates every few frames */
+    imageStore(atlas, pixel, mix(result, imageLoad(atlas, pixel), first_update != 0 ? 0.0 : 0.8));   /* each probe updates every few frames */
 #ifdef PROBE_IRRADIANCE_COMPUTE
     if (local == 0u) probe_active[index] = float(backfaces) < 0.25 * float(PROBE_RAYS) ? 1.0 : 0.0;
 #endif

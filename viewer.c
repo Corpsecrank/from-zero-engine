@@ -352,7 +352,7 @@ static void create_indirect_lighting(void) {
     v.uniforms.probe_grid[3] = PROBE_SPACING;
     v.uniforms.probe_counts[3] = PROBE_TILES_PER_ROW;
     v.probe_total = v.uniforms.probe_counts[0] * v.uniforms.probe_counts[1] * v.uniforms.probe_counts[2];
-    v.probe_step = 8;   /* an eighth of the probes each frame */
+    v.probe_step = 16;   /* a sixteenth of the probes each frame */
     u32 rows = (v.probe_total + PROBE_TILES_PER_ROW - 1) / PROBE_TILES_PER_ROW;
     float *active = allocate_memory((u64)v.probe_total * 4);
     for (u32 i = 0; i < v.probe_total; i++) active[i] = 1;
@@ -603,10 +603,13 @@ static void release_frame(void) {
 
 typedef struct { float x, y, z, yaw, pitch; } Viewpoint;
 
-static const Viewpoint VIEWPOINTS[] = {   /* for screenshots: along the courtyard, the arcade, and the upper gallery */
-    { -11.0f, 1.7f, -0.3f, 1.5708f, 0.08f },
-    { 8.0f, 1.6f, 3.6f, -1.25f, 0.05f },
-    { -9.5f, 6.2f, -4.0f, 1.2f, -0.12f },
+static const Viewpoint VIEWPOINTS[] = {   /* for screenshots */
+    { -11.0f, 1.7f, -0.3f, 1.5708f, 0.08f },   /* through the arch: sun shaft */
+    { 8.0f, 1.6f, 3.6f, -1.25f, 0.05f },       /* lower arcade */
+    { -9.5f, 6.2f, -4.0f, 1.2f, -0.12f },      /* upper gallery */
+    { -6.0f, 1.6f, -0.4f, 1.5708f, 0.42f },    /* courtyard, looking up the galleries */
+    { 0.5f, 1.4f, 0.0f, 0.0f, 1.15f },         /* straight up at the sky */
+    { 6.0f, 6.4f, 4.6f, -0.9f, -0.35f },       /* from the gallery, down into the courtyard */
 };
 
 static void place_camera(const Viewpoint *at) {
@@ -719,12 +722,15 @@ int viewer_main(const char *scene_path, int screenshot, int validate) {
               "1-6 switch shadows, ambient occlusion, indirect light, bloom, anti-aliasing, fog. F12 screenshot, Esc quit.\n");
         place_camera(&VIEWPOINTS[0]);
         double last = now_seconds(), fps_timer = last;
+        float smooth_dt = 1.0f / 60.0f;
         u32 frames = 0, shots = 0;
         while (window_wait()) {
             double now = now_seconds();
             float dt = (float)(now - last);
             last = now;
-            move_camera(dt > 0.1f ? 0.1f : dt);
+            /* moving by a smoothed frame time keeps motion even when one frame is late */
+            smooth_dt += ((dt > 0.1f ? 0.1f : dt) - smooth_dt) * 0.1f;
+            move_camera(smooth_dt);
             toggle_features();
             v.exposure_adaptation = 1.0f - 1.0f / (1.0f + 3.0f * dt);   /* settles in about a second */
             render_frame((float)(now - start));
