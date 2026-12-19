@@ -714,3 +714,31 @@ static u32 vulkan_stop(void) {
 }
 
 const Backend vulkan_backend = { "Vulkan", vulkan_start, vulkan_draw, vulkan_stop };
+
+/* --check-shaders: SPIR-V from our own compiler handed to the driver with the validation layer
+   watching, on a device with the features the scene viewer's shaders need. */
+int vulkan_check_begin(void) {
+    gpu = (__typeof__(gpu)){ 0 };
+    if (!create_instance(1) || !pick_device()) return 0;
+    u32 features[55] = { 0 };
+    features[2] = features[25] = features[26] = features[29] = 1;   /* cube arrays, stores from any stage, extended image formats */
+    float priority = 1;
+    QueueCreateInfo queue = { 2, 0, 0, gpu.family, 1, &priority };
+    DeviceCreateInfo device = { 3, 0, 0, 1, &queue, 0, 0, 0, 0, features };
+    check(vk.CreateDevice(gpu.physical_device, &device, 0, &gpu.device), "vkCreateDevice");
+    return 1;
+}
+
+void vulkan_check_module(const u32 *words, u32 count) {
+    ShaderModuleCreateInfo info = { 16, 0, 0, (u64)count * 4, words };
+    Object module;
+    check(vk.CreateShaderModule(gpu.device, &info, 0, &module), "vkCreateShaderModule");
+    vk.DestroyShaderModule(gpu.device, module, 0);
+}
+
+int vulkan_check_end(void) {
+    vk.DestroyDevice(gpu.device, 0);
+    vk.DestroyDebugUtilsMessengerEXT(gpu.instance, gpu.messenger, 0);
+    vk.DestroyInstance(gpu.instance, 0);
+    return (int)gpu.messages;
+}

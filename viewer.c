@@ -220,7 +220,24 @@ static void update_sun(void) {
 
 /* ---------------------------------------------------------------- GPU resources */
 
-static int own_shaders;   /* --own-shaders: each stage through our compiler and back to GLSL, to check the compiler */
+static int own_shaders;   /* --own-shaders: each stage through our compiler and back to GLSL, to check the compiler; 2 for --check-shaders */
+static u32 checked_stages;
+
+int vulkan_check_begin(void);
+void vulkan_check_module(const u32 *words, u32 count);
+int vulkan_check_end(void);
+
+static void check_stage(const char *stage_name, ShaderStage stage) {
+    char error[256];
+    Spirv spirv;
+    const Shader *shader = shader_compile(viewer_glsl, stage_name, stage, error, sizeof error);
+    if (!shader || !shader_spirv(shader, &spirv, error, sizeof error)) {
+        print(stage_name), print(": "), print(error), print("\n");
+        fail("our shader compiler refused viewer.glsl");
+    }
+    vulkan_check_module(spirv.words, spirv.word_count);
+    checked_stages++;
+}
 
 static u32 own_shader(u32 kind, const char *stage_name, ShaderStage stage) {
     static char *text;
@@ -237,6 +254,11 @@ static u32 own_shader(u32 kind, const char *stage_name, ShaderStage stage) {
 }
 
 static u32 program(const char *vertex_stage, const char *fragment_stage) {
+    if (own_shaders == 2) {   /* vertex before fragment: the fragment stage takes its input locations from it */
+        check_stage(vertex_stage, fragment_stage ? STAGE_VERTEX : STAGE_COMPUTE);
+        if (fragment_stage) check_stage(fragment_stage, STAGE_FRAGMENT);
+        return 0;
+    }
     if (own_shaders) {
         u32 first = fragment_stage ? own_shader(GL_VERTEX_SHADER, vertex_stage, STAGE_VERTEX) : own_shader(GL_COMPUTE_SHADER, vertex_stage, STAGE_COMPUTE);
         return gl_link(first, fragment_stage ? own_shader(GL_FRAGMENT_SHADER, fragment_stage, STAGE_FRAGMENT) : 0);
@@ -514,6 +536,18 @@ static void create_programs(void) {
     v.probe_trace_program = program("PROBE_TRACE_COMPUTE", 0);
     v.probe_irradiance_program = program("PROBE_IRRADIANCE_COMPUTE", 0);
     v.probe_distance_program = program("PROBE_DISTANCE_COMPUTE", 0);
+}
+
+/* Every program's stages as our SPIR-V, created as Vulkan shader modules under the validation layer.
+   Returns the number of validation messages. */
+int viewer_check_shaders(void) {
+    if (!vulkan_check_begin()) fail("--check-shaders needs Vulkan and its validation layer");
+    own_shaders = 2;
+    create_programs();
+    int messages = vulkan_check_end();
+    print_number(checked_stages), print(" stages created as Vulkan shader modules, ");
+    print_number((u64)messages), print(" validation messages\n");
+    return messages;
 }
 
 /* ---------------------------------------------------------------- passes */

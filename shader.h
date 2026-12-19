@@ -241,6 +241,22 @@ const Shader *shader_compile(const char *source, const char *stage_name, ShaderS
    check our front end by running what it understood. Returns the length, or 0 if out ran short. */
 u64 shader_glsl(const Shader *shader, char *out, u64 room);
 
+/* The stage as SPIR-V 1.3 for Vulkan 1.1 (spirv.c). OpenGL numbers uniform blocks, samplers,
+   images and buffers separately, so each kind keeps its binding number in a descriptor set of its
+   own: 0 uniform blocks, 1 samplers, 2 images, 3 buffer blocks. Loose uniforms become one push
+   constant block laid out as std430 in location order. A vertex stage's outputs without a location
+   take the next free ones, and the fragment stage compiled next finds them by name, so compile a
+   program's vertex stage before its fragment stage. The words live until the next call. */
+enum { SET_UNIFORM_BLOCKS, SET_SAMPLERS, SET_IMAGES, SET_BUFFERS };
+#define NO_UNIFORM 0xFFFFFFFFu
+typedef struct {
+    const u32 *words;
+    u32 word_count;
+    u32 push_constant_size;
+    u32 uniform_offset[32];   /* by location: where that loose uniform sits in the push constants, or NO_UNIFORM */
+} Spirv;
+int shader_spirv(const Shader *shader, Spirv *out, char *error, u32 error_size);
+
 /* The numeric type with these parts, for backends that build types of their own. */
 const Type *numeric_type(Base base, u32 rows, u32 columns);
 

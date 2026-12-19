@@ -878,6 +878,7 @@ int engine_main(int argument_count, char **arguments) {
 #ifdef GPU_BACKENDS
         else if (text_equal(arguments[i], "--scene") && i + 1 < argument_count) scene = arguments[++i];
         else if (text_equal(arguments[i], "--own-shaders")) own_shaders = 1;
+        else if (text_equal(arguments[i], "--check-shaders")) return viewer_check_shaders();
 #endif
         else if (text_equal(arguments[i], "--backend") && i + 1 < argument_count) {
             backend = 0;
@@ -893,7 +894,7 @@ int engine_main(int argument_count, char **arguments) {
             }
             i++;
         } else {
-            fail("usage: scratch-engine [--backend name | --scene file.gltf [--own-shaders]] [--validate] [--screenshot | --compare]");
+            fail("usage: scratch-engine [--backend name | --scene file.gltf [--own-shaders] | --check-shaders] [--validate] [--screenshot | --compare]");
         }
     }
 #ifdef GPU_BACKENDS
