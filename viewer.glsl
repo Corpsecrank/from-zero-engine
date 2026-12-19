@@ -243,6 +243,7 @@ void main() {
 out vec3 world_position;
 out vec2 corner;
 out vec3 facing, across;
+out float thinness;   /* how much of a pixel the drop really covers, once widened to one */
 uint scramble(uint x) { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16; return x; }
 float random(uint droplet, uint salt) { return float(scramble(droplet * 4u + salt) & 0xFFFFu) / 65535.0; }
 void main() {
@@ -275,6 +276,11 @@ void main() {
     float speed = length(along);
     along = speed > 1e-3 ? along / speed : vec3(0.0, 1.0, 0.0);
     across = normalize(cross(along, facing));
+    /* A drop thinner than a pixel would flicker in and out; draw it a pixel wide and fainter instead. */
+    vec4 clip_centre = view_projection * vec4(centre, 1.0), clip_side = view_projection * vec4(centre + across * radius, 1.0);
+    float pixels = length((clip_side.xy / clip_side.w - clip_centre.xy / clip_centre.w) * resolution.xy * 0.5);
+    thinness = min(pixels / 0.7, 1.0);
+    radius /= thinness;
     float length_half = radius + speed * 0.012;   /* stretched by its motion over a frame or so */
     world_position = centre + across * corner.x * radius + along * corner.y * length_half;
     gl_Position = view_projection * vec4(world_position, 1.0);
@@ -282,18 +288,48 @@ void main() {
 #endif
 
 #ifdef SPRAY_FRAGMENT
+/* Drawn after lighting and blended over it: each drop bends the scene behind it, reflects the
+   room at grazing angles and catches the sun as a glint. */
+layout(binding = 0) uniform sampler2D previous_frame;   /* last frame's lit image: what lies behind the drop */
+layout(binding = 1) uniform sampler2DShadow shadow_map;
+layout(binding = 2) uniform sampler2D irradiance_atlas;
+layout(binding = 3) uniform sampler2D distance_atlas;
+layout(binding = 4) uniform samplerCube sky_specular;
+layout(binding = 5) uniform sampler2D fog_map;
+layout(location = 0) uniform int previous_valid;
 in vec3 world_position;
 in vec2 corner;
 in vec3 facing, across;
-layout(location = 0) out vec4 out_albedo_metallic;
-layout(location = 1) out vec4 out_normal_roughness;
+in float thinness;
+out vec4 color;
 void main() {
-    if (dot(corner, corner) > 1.0) discard;   /* a rounded streak */
-    /* spray is mostly see-through: drawn in some pixels each frame, the anti-aliasing blends it */
-    if (pixel_noise(gl_FragCoord.xy + 53.0) > 0.4) discard;
+    float edge = dot(corner, corner);
+    if (edge > 1.0) discard;   /* a rounded streak */
     vec3 n = normalize(facing * sqrt(1.0 - corner.x * corner.x) + across * corner.x);   /* curved across, like a falling drop */
-    out_albedo_metallic = vec4(0.55, 0.6, 0.62, 0.0);   /* aerated water scatters light: it reads white */
-    out_normal_roughness = vec4(n, 0.15);
+    vec3 view = normalize(camera.xyz - world_position);
+    float nv = max(dot(n, view), 0.0), reflectance = 0.02 + 0.98 * pow(1.0 - nv, 5.0);   /* water's Fresnel */
+
+    vec3 bent = refract(-view, n, 1.0 / 1.33), behind = vec3(0.0);
+    vec4 previous = previous_view_projection * vec4(world_position + bent * 0.4, 1.0);   /* ponytail: the scene assumed 0.4 m behind */
+    if (previous_valid != 0) behind = textureLod(previous_frame, clamp(previous.xy / previous.w * 0.5 + 0.5, 0.0, 1.0), 0.0).rgb;
+
+    vec3 mirror = reflect(-view, n);
+    vec3 reflected = enabled(INDIRECT) ? sample_probes(irradiance_atlas, distance_atlas, world_position, mirror, view)
+                                       : textureLod(sky_specular, mirror, 2.0).rgb;
+    vec4 s = shadow_matrix * vec4(world_position, 1.0);
+    float lit = enabled(SHADOWS) ? texture(shadow_map, vec3(s.xy, s.z - 0.0005)) : 1.0;
+    vec3 h = normalize(view + sun.xyz);
+    float a = 0.08 * 0.08, nl = max(dot(n, sun.xyz), 0.0);
+    float glint = ggx_distribution(a * a, max(dot(n, h), 0.0)) * smith_visibility(a, nv, nl) * nl;
+    vec3 own = reflected * reflectance + sunlight() * lit * min(glint * 0.02, 20.0);   /* 0.02: water's Fresnel at the glint */
+    /* air churned into the water scatters a little light of its own */
+    own += 0.02 * (enabled(INDIRECT) ? sample_probes(irradiance_atlas, distance_atlas, world_position, view, view) : vec3(0.1))
+         + 0.004 * sunlight() * lit;
+    own *= textureLod(fog_map, gl_FragCoord.xy * resolution.zw, 0.0).a;
+
+    float coverage = (1.0 - smoothstep(0.5, 1.0, edge)) * 0.6 * thinness;
+    if (previous_valid == 0) color = vec4(own * coverage, 0.0);   /* nothing to see through yet: add the light alone */
+    else color = vec4((behind * (1.0 - reflectance) + own) * coverage, coverage);   /* premultiplied */
 }
 #endif
 

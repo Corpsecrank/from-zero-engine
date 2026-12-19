@@ -45,7 +45,7 @@ static struct {
     u32 probe_total, probe_step, probes_updated, random;
     u32 shadow_map, sky_cube, specular_cube, albedo, normal, depth, occlusion, lit, history[2], bloom[BLOOM_LEVELS], output;
     u32 shadow_target, gbuffer_target, occlusion_target, lit_target, history_target[2], bloom_target[BLOOM_LEVELS];
-    u32 output_target, scratch_target;
+    u32 output_target, scratch_target, spray_target;
     u32 shown[3], shown_target[3], shown_count;
     u32 plain_depth_sampler;   /* images the desktop shows straight from the GPU */
     FrameUniforms uniforms;
@@ -288,6 +288,7 @@ static void create_targets(void) {
     v.fog_target = target(1, &v.fog, 0);
     v.lit = texture(GL_TEXTURE_2D, GL_RGBA16F, w, h, 1, GL_NEAREST);
     v.lit_target = target(1, &v.lit, 0);
+    v.spray_target = target(1, &v.lit, v.depth);
     for (int i = 0; i < 2; i++) {
         v.history[i] = texture(GL_TEXTURE_2D, GL_RGBA16F, w, h, 1, GL_LINEAR);
         v.history_target[i] = target(1, &v.history[i], 0);
@@ -506,6 +507,27 @@ static void update_probes(void) {
     v.probes_fresh = 0;
 }
 
+/* The fountain's drops, see-through, blended over the lit image and hidden behind what is nearer. */
+static void draw_spray(u32 current) {
+    gl.BindFramebuffer(GL_FRAMEBUFFER, v.spray_target);
+    gl.Enable(GL_DEPTH_TEST);
+    gl.DepthMask(0);
+    gl.Enable(GL_BLEND);
+    gl.BlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    gl.UseProgram(v.spray_program);
+    gl.Uniform1i(0, v.history_valid);
+    bind(0, GL_TEXTURE_2D, v.history[current ^ 1]);
+    bind(1, GL_TEXTURE_2D, v.shadow_map);
+    bind(2, GL_TEXTURE_2D, v.irradiance_atlas);
+    bind(3, GL_TEXTURE_2D, v.distance_atlas);
+    bind(4, GL_TEXTURE_CUBE_MAP, v.specular_cube);
+    bind(5, GL_TEXTURE_2D, v.fog);
+    gl.DrawArraysInstanced(GL_TRIANGLES, 0, 6, SPRAY_DROPLETS);   /* each a streak of two triangles */
+    gl.Disable(GL_BLEND);
+    gl.DepthMask(1);
+    gl.Disable(GL_DEPTH_TEST);
+}
+
 static void render_frame(float seconds) {
     update_camera_matrices();
     v.uniforms.camera[3] = seconds;
@@ -530,8 +552,6 @@ static void render_frame(float seconds) {
     gl.UseProgram(v.gbuffer_program);
     gl.UniformMatrix4fv(0, 1, 0, v.uniforms.view_projection);
     draw_scene(0);
-    gl.UseProgram(v.spray_program);
-    gl.DrawArraysInstanced(GL_TRIANGLES, 0, 6, SPRAY_DROPLETS);   /* each a streak of two triangles */
     gl.Disable(GL_DEPTH_TEST);
 
     gl.UseProgram(v.occlusion_program);
@@ -563,6 +583,7 @@ static void render_frame(float seconds) {
     gl.Uniform1i(0, v.history_valid);
     fullscreen(v.lit_target, v.width, v.height);
     gl.BindSampler(9, 0);
+    draw_spray(current);
 
     gl.UseProgram(v.anti_aliasing_program);
     gl.Uniform1i(0, v.history_valid);
