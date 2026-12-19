@@ -25,16 +25,17 @@ levels of the reference.
 ## Scene viewer: Unreal 4-class rendering (OpenGL)
 
     ./build.sh gpu
-    ./scratch-engine-gpu --scene materials/Sponza/Sponza.gltf               # live, 1600x900
-    ./scratch-engine-gpu --scene materials/Sponza/Sponza.gltf --screenshot  # seven 1080p views and comparisons
+    ./scratch-engine-gpu --scene materials/Sponza/Sponza.gltf               # live, 1080p fullscreen
+    ./scratch-engine-gpu --scene materials/Sponza/Sponza.gltf --screenshot  # ten 1080p views, comparisons and dusk
 
 The test scene is the Khronos glTF Sample Assets version of Crytek Sponza
 (CC-BY), downloaded into `materials/` and not committed. Everything that reads
 it is written here: JSON, glTF, PNG (with its own inflate) and baseline JPEG.
 
 WASD move, Q/E down/up, Shift faster, drag to look, arrow keys move the sun,
-1-7 switch shadows, ambient occlusion, bounce light, bloom, anti-aliasing,
-fog and reflections to see what each adds, F12 screenshot.
+1-8 switch shadows, ambient occlusion, bounce light, bloom, anti-aliasing,
+fog, reflections, and depth of field with motion blur to see what each adds.
+F throws a ball, G throws a crate, F12 screenshot, Esc quit.
 
 Each frame, all built from published work (cited in `viewer.glsl`):
 
@@ -44,18 +45,21 @@ Each frame, all built from published work (cited in `viewer.glsl`):
 | Normal maps | tangent frames from screen derivatives (Schüler 2013) |
 | Sun shadows | 4096 shadow map, soft with distance from the caster (Fernando, PCSS, 2005), re-drawn only when the sun moves |
 | Sky | physically based atmosphere, Rayleigh, Mie and ozone (Nishita 1993, Bruneton 2008, Hillaire 2020) |
-| Reflections | screen-space ray march on smooth surfaces (McGuire and Mara 2014), the light probes for rough ones, pre-filtered sky beyond (split-sum) |
+| Reflections | screen-space ray march on smooth surfaces (McGuire and Mara 2014), rays through our BVH where the screen cannot see, the light probes for rough ones, pre-filtered sky beyond (split-sum) |
+| Local lights | a lantern and four fire bowls, each with a cube shadow map, soft and flickering; animated flame cards |
 | Bounce light | 2,940 light probes updated by rays traced on the GPU through our own BVH (Majercik et al., DDGI, 2019) |
 | Ambient occlusion | Scalable Ambient Obscurance (McGuire 2012) with multi-bounce (Jimenez 2016) |
-| Volumetric fog | ray-marched through the shadow map, height falloff (Hillaire 2015) |
-| Anti-aliasing | temporal, jittered, variance clipping, sample reconstruction (Karis 2014) |
+| Volumetric fog | ray-marched through the shadow map, height falloff, drifting dust, fires glowing in the haze through their cube maps (Hillaire 2015) |
+| Anti-aliasing | temporal, jittered, variance clipping, sample reconstruction (Karis 2014); also the upscaler, from 75% resolution |
+| Lens | depth of field (before the anti-aliasing) and motion blur over a 180 degree shutter (after it), gathered (Jimenez 2014) |
 | Bloom | 13-tap down, tent up (Jimenez 2014) |
-| Water | a stone fountain the viewer adds to the courtyard: 3,000 GPU droplets on ballistic paths, rings where they land, ripples from summed travelling waves, mirrored by the reflections above |
+| Water | a stone fountain the viewer adds to the courtyard: GPU droplets that refract and catch the sun, a simulated wave equation over the pool, splash crowns and jets, foam and 4,000 bubbles |
+| Physics | rigid balls and crates thrown into the scene, colliding with Sponza's triangles through the BVH and with each other, floating by buoyancy and making wakes (`physics.c`) |
 | Exposure, tone | metered auto exposure; ACES filmic (Hill's fit) |
 
-About 10 ms a frame at 1080p on an RX 580, zero OpenGL debug messages.
+About 15-24 ms a frame at 1080p on an RX 580 (40-50 fps live), zero OpenGL debug messages.
 Not done yet: the scene viewer runs on OpenGL only; Vulkan, DX12 and Metal
-need a shader compiler of our own first. No local lights, no skinned or moving meshes.
+need a shader compiler of our own first. No skinned meshes.
 
 ## Proof it uses no libraries
 
