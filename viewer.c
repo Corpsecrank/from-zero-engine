@@ -19,6 +19,7 @@ __asm__(".section .rodata\n.global viewer_glsl\n.hidden viewer_glsl\nviewer_glsl
 #define PROBE_TILES_PER_ROW 128
 #define NEAR 0.05f
 #define FAR 200.0f
+#define SPRAY_DROPLETS 4200     /* the first 3000 leave the spout (SPOUT_DROPLETS in viewer.glsl), the rest splash */
 
 enum { SHADOWS = 1, AMBIENT_OCCLUSION = 2, INDIRECT = 4, BLOOM = 8, ANTI_ALIASING = 16, FOG = 32, REFLECTIONS = 64 };
 
@@ -530,7 +531,7 @@ static void render_frame(float seconds) {
     gl.UniformMatrix4fv(0, 1, 0, v.uniforms.view_projection);
     draw_scene(0);
     gl.UseProgram(v.spray_program);
-    gl.DrawArraysInstanced(GL_TRIANGLES, 0, 6, 3000);   /* 3000 droplets, each a streak of two triangles */
+    gl.DrawArraysInstanced(GL_TRIANGLES, 0, 6, SPRAY_DROPLETS);   /* each a streak of two triangles */
     gl.Disable(GL_DEPTH_TEST);
 
     gl.UseProgram(v.occlusion_program);

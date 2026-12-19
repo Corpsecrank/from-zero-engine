@@ -35,6 +35,7 @@ layout(std140, binding = 0) uniform FrameUniforms {
 const float PI = 3.14159265;
 const vec3 SPOUT = vec3(-0.5, 1.1, -0.25);   /* top of the plinth add_pool puts in the water */
 const float WATER_LEVEL = 0.36;
+const uint SPOUT_DROPLETS = 3000u;   /* instances past these are splash; viewer.c draws SPRAY_DROPLETS */
 const uint SHADOWS = 1u, AMBIENT_OCCLUSION = 2u, INDIRECT = 4u, BLOOM = 8u, ANTI_ALIASING = 16u, FOG = 32u, REFLECTIONS = 64u;
 bool enabled(uint feature) { return (options.x & feature) != 0u; }
 
@@ -246,13 +247,25 @@ uint scramble(uint x) { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846
 float random(uint droplet, uint salt) { return float(scramble(droplet * 4u + salt) & 0xFFFFu) / 65535.0; }
 void main() {
     uint droplet = uint(gl_InstanceID);
-    float angle = random(droplet, 0u) * 2.0 * PI;
-    float up = mix(2.1, 2.7, random(droplet, 1u)), out_speed = mix(0.3, 0.6, random(droplet, 2u));
-    vec3 velocity0 = vec3(cos(angle) * out_speed, up, sin(angle) * out_speed);
-    float drop = SPOUT.y - WATER_LEVEL, g = 9.81;
-    float flight = (up + sqrt(up * up + 2.0 * g * drop)) / g;   /* until it reaches the water */
+    float angle = random(droplet, 0u) * 2.0 * PI, g = 9.81;
+    vec3 start, velocity0;
+    float flight, radius;
+    if (droplet < SPOUT_DROPLETS) {
+        float up = mix(2.1, 2.7, random(droplet, 1u)), out_speed = mix(0.3, 0.6, random(droplet, 2u));
+        start = SPOUT;
+        velocity0 = vec3(cos(angle) * out_speed, up, sin(angle) * out_speed);
+        flight = (up + sqrt(up * up + 2.0 * g * (SPOUT.y - WATER_LEVEL))) / g;   /* until it reaches the water */
+        radius = 0.003;
+    } else {   /* splash: kicked up in short arcs from the ring where the spray lands */
+        float ring = mix(0.21, 0.42, random(droplet, 1u)), kick = random(droplet, 2u) * 2.0 * PI;
+        float up = mix(0.4, 1.1, random(droplet, 3u)), out_speed = mix(0.1, 0.4, random(droplet, 2u));
+        start = vec3(SPOUT.x + cos(angle) * ring, WATER_LEVEL, SPOUT.z + sin(angle) * ring);
+        velocity0 = vec3(cos(kick) * out_speed, up, sin(kick) * out_speed);
+        flight = 2.0 * up / g;
+        radius = 0.002;
+    }
     float t = mod(camera.w + random(droplet, 3u) * flight, flight);
-    vec3 centre = SPOUT + velocity0 * t + vec3(0.0, -0.5 * g * t * t, 0.0);
+    vec3 centre = start + velocity0 * t + vec3(0.0, -0.5 * g * t * t, 0.0);
     vec3 velocity = velocity0 + vec3(0.0, -g * t, 0.0);
 
     const vec2 CORNERS[6] = vec2[6](vec2(-1, -1), vec2(1, -1), vec2(1, 1), vec2(-1, -1), vec2(1, 1), vec2(-1, 1));
@@ -262,7 +275,7 @@ void main() {
     float speed = length(along);
     along = speed > 1e-3 ? along / speed : vec3(0.0, 1.0, 0.0);
     across = normalize(cross(along, facing));
-    float radius = 0.003, length_half = radius + speed * 0.012;   /* stretched by its motion over a frame or so */
+    float length_half = radius + speed * 0.012;   /* stretched by its motion over a frame or so */
     world_position = centre + across * corner.x * radius + along * corner.y * length_half;
     gl_Position = view_projection * vec4(world_position, 1.0);
 }
@@ -341,8 +354,14 @@ vec3 water_normal(vec2 p, float time) {
 
 void main() {
     if (material.z < 0.0) {   /* water: dark, nearly a mirror; reflections and Fresnel do the rest */
-        out_albedo_metallic = vec4(base_color_factor.rgb, 0.0);
-        out_normal_roughness = vec4(water_normal(world_position.xz, camera.w), material.y);
+        /* foam where the spray lands: a churning band, pale and rough */
+        vec2 from_spout = world_position.xz - SPOUT.xz;
+        float r = length(from_spout), around = atan(from_spout.y, from_spout.x), time = camera.w;
+        float churn = sin(r * 70.0 - time * 6.0 + 2.0 * sin(around * 9.0 + time * 1.3))
+                    * sin(around * 23.0 - time * 2.1 + r * 30.0);
+        float foam = smoothstep(0.16, 0.24, r) * (1.0 - smoothstep(0.38, 0.5, r)) * smoothstep(-0.2, 0.6, churn);
+        out_albedo_metallic = vec4(mix(base_color_factor.rgb, vec3(0.5, 0.53, 0.52), foam * 0.7), 0.0);
+        out_normal_roughness = vec4(water_normal(world_position.xz, time), mix(material.y, 0.6, foam));
         return;
     }
     vec3 n = normalize(world_normal);
