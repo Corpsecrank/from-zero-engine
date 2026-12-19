@@ -691,6 +691,7 @@ static const Viewpoint VIEWPOINTS[] = {   /* for screenshots */
     { 0.5f, 1.4f, 0.0f, 0.0f, 1.15f },         /* straight up at the sky */
     { 6.0f, 6.4f, 4.6f, -0.9f, -0.35f },       /* from the gallery, down into the courtyard */
     { 2.9f, 0.8f, -0.75f, -1.42f, -0.08f },    /* low along the pool */
+    { 0.45f, 0.75f, -0.25f, -1.5708f, -0.3f }, /* close on where the fountain lands */
 };
 
 static void place_camera(const Viewpoint *at) {
