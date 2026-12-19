@@ -9,7 +9,7 @@ LINUX_FLAGS="$FLAGS -nostdlib -fno-pie -no-pie -fno-tree-loop-distribute-pattern
 
 case "$1" in
 gpu)
-    cc $LINUX_FLAGS -DGPU_BACKENDS -o scratch-engine-gpu engine.c linux.c vulkan.c opengl.c loaders.c bvh.c viewer.c \
+    cc $LINUX_FLAGS -DGPU_BACKENDS -o scratch-engine-gpu engine.c linux.c vulkan.c opengl.c loaders.c bvh.c physics.c viewer.c \
        -l:libvulkan.so.1 -l:libEGL.so.1 ;;
 windows)
     command -v lld-link >/dev/null || { echo "The Windows build needs lld-link: sudo apt install lld"; exit 1; }

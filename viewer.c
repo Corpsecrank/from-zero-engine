@@ -25,6 +25,9 @@ __asm__(".section .rodata\n.global viewer_glsl\n.hidden viewer_glsl\nviewer_glsl
 #define SPOUT_DROPLETS 3000     /* matches viewer.glsl */
 #define SPRAY_DROPLETS 6000     /* the first SPOUT_DROPLETS leave the spout, the rest splash */
 #define FOAM_BUBBLES 4000       /* matches viewer.glsl */
+#define MAX_BALLS 32
+#define PHYSICS_STEP (1.0f / 240.0f)
+#define BALL_VERTICES (24 * 16 * 6)   /* BALL_SLICES * BALL_STACKS quads in viewer.glsl */
 #define WAVE_WIDTH 512          /* the pool's wave grid; matches WAVE_CELLS in viewer.glsl */
 #define WAVE_HEIGHT 163
 #define WAVE_STEP (1.0f / 240.0f)
@@ -57,6 +60,14 @@ static struct {
     u32 *image_textures, white_texture, flat_normal_texture;
     u32 fog_program, fog, fog_target;
     u32 light_shadow_program, light_shadows, light_shadow_target, reflection_program, reflections;
+    u32 ball_program, ball_shadow_program, wake_program, ball_buffer, motion, shadow_static, shadow_static_target;
+    Bvh bvh;   /* kept on the CPU too, for the physics */
+    Ball balls[MAX_BALLS];
+    float previous_balls[MAX_BALLS][7];   /* position and orientation at the last frame, for motion vectors */
+    float wake[MAX_BALLS][2];             /* water pushed aside and air driven in, not yet given to the waves */
+    u32 ball_count, next_ball;
+    float physics_time, shadow_transform[16];
+    int shadow_fresh;
     u32 spray_program, wave_program, impact_program, wave[2], wave_target[2], wave_current;
     float wave_time;
     u32 shadow_program, gbuffer_program, sky_program, specular_program, occlusion_program, lighting_program;
@@ -288,6 +299,8 @@ static void create_targets(void) {
     gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
     gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
     v.shadow_target = target(0, 0, v.shadow_map);
+    v.shadow_static = texture(GL_TEXTURE_2D, GL_DEPTH_COMPONENT32F, SHADOW_SIZE, SHADOW_SIZE, 1, GL_LINEAR);   /* the scene alone; moving things are added each frame */
+    v.shadow_static_target = target(0, 0, v.shadow_static);
     gl.GenSamplers(1, &v.plain_depth_sampler);   /* reads the shadow map's depths, not comparisons */
     gl.SamplerParameteri(v.plain_depth_sampler, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     gl.SamplerParameteri(v.plain_depth_sampler, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
@@ -301,8 +314,9 @@ static void create_targets(void) {
     v.albedo = texture(GL_TEXTURE_2D, GL_SRGB8_ALPHA8, w, h, 1, GL_NEAREST);
     v.normal = texture(GL_TEXTURE_2D, GL_RGBA16F, w, h, 1, GL_NEAREST);
     v.depth = texture(GL_TEXTURE_2D, GL_DEPTH_COMPONENT32F, w, h, 1, GL_NEAREST);
-    u32 gbuffer[2] = { v.albedo, v.normal };
-    v.gbuffer_target = target(2, gbuffer, v.depth);
+    v.motion = texture(GL_TEXTURE_2D, GL_RGBA16F, w, h, 1, GL_NEAREST);   /* where moving things were last frame */
+    u32 gbuffer[3] = { v.albedo, v.normal, v.motion };
+    v.gbuffer_target = target(3, gbuffer, v.depth);
     v.occlusion = texture(GL_TEXTURE_2D, GL_R8, w, h, 1, GL_NEAREST);
     v.occlusion_target = target(1, &v.occlusion, 0);
     v.fog = texture(GL_TEXTURE_2D, GL_RGBA16F, w / 2, h / 2, 1, GL_LINEAR);   /* fog is soft: half resolution is plenty */
@@ -381,8 +395,9 @@ static void create_indirect_lighting(void) {
     print(" ms\n");
     v.bvh_buffers[0] = storage_buffer(2, (u64)bvh.node_count * sizeof(BvhNode), bvh.nodes);
     v.bvh_buffers[1] = storage_buffer(3, (u64)bvh.triangle_count * sizeof(BvhTriangle), bvh.triangles);
-    release_memory(bvh.nodes, (u64)bvh.triangle_count * 2 * sizeof(BvhNode));
-    release_memory(bvh.triangles, (u64)bvh.triangle_count * sizeof(BvhTriangle));
+    v.ball_buffer = storage_buffer(7, MAX_BALLS * 24 * 4, 0);
+    gl.BufferData(GL_SHADER_STORAGE_BUFFER, MAX_BALLS * 24 * 4, 0, GL_DYNAMIC_DRAW);   /* rewritten every frame */
+    v.bvh = bvh;
     release_memory(skip, s->primitive_count);
 
     v.material_colors = storage_buffer(4, (u64)s->material_count * 16, 0);
@@ -440,6 +455,9 @@ static void create_programs(void) {
     v.gbuffer_program = program("SCENE_VERTEX", "GBUFFER_FRAGMENT");
     v.spray_program = program("SPRAY_VERTEX", "SPRAY_FRAGMENT");
     v.light_shadow_program = program("SCENE_VERTEX", "LIGHT_SHADOW_FRAGMENT");
+    v.ball_program = program("BALL_VERTEX", "BALL_FRAGMENT");
+    v.ball_shadow_program = program("BALL_VERTEX", "BALL_SHADOW_FRAGMENT");
+    v.wake_program = program("WAKE_VERTEX", "IMPACT_FRAGMENT");
     v.reflection_program = program("REFLECTION_TRACE_COMPUTE", 0);
     v.wave_program = program("WAVE_COMPUTE", 0);
     v.impact_program = program("IMPACT_VERTEX", "IMPACT_FRAGMENT");
@@ -503,7 +521,7 @@ static void render_sun_dependent(void) {   /* the sky, its reflections and the s
         for (u32 face = 0; face < 6; face++) cube_face(v.specular_cube, face, level);
     }
 
-    gl.BindFramebuffer(GL_FRAMEBUFFER, v.shadow_target);
+    gl.BindFramebuffer(GL_FRAMEBUFFER, v.shadow_static_target);
     gl.Viewport(0, 0, SHADOW_SIZE, SHADOW_SIZE);
     gl.Enable(GL_DEPTH_TEST);
     gl.DepthFunc(GL_LESS);
@@ -511,14 +529,95 @@ static void render_sun_dependent(void) {   /* the sky, its reflections and the s
     gl.Enable(GL_POLYGON_OFFSET_FILL);
     gl.PolygonOffset(1.5f, 2.0f);
     gl.UseProgram(v.shadow_program);
-    float shadow_transform[16], from_texture[16] = { 2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 2, 0, -1, -1, -1, 1 };
-    multiply(shadow_transform, from_texture, v.uniforms.shadow_matrix);   /* back from 0..1 to clip space */
-    gl.UniformMatrix4fv(0, 1, 0, shadow_transform);
+    float from_texture[16] = { 2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 2, 0, -1, -1, -1, 1 };
+    multiply(v.shadow_transform, from_texture, v.uniforms.shadow_matrix);   /* back from 0..1 to clip space */
+    gl.UniformMatrix4fv(0, 1, 0, v.shadow_transform);
     draw_scene(1);
     gl.Disable(GL_POLYGON_OFFSET_FILL);
     gl.Disable(GL_DEPTH_TEST);
     v.sun_changed = 0;
     v.history_valid = 0;
+    v.shadow_fresh = 1;
+}
+
+/* The sun's shadow map: the scene's, copied, with the balls drawn in where they are now. */
+static void update_moving_shadows(void) {
+    if (!v.ball_count && !v.shadow_fresh) return;
+    gl.CopyImageSubData(v.shadow_static, GL_TEXTURE_2D, 0, 0, 0, 0, v.shadow_map, GL_TEXTURE_2D, 0, 0, 0, 0, SHADOW_SIZE, SHADOW_SIZE, 1);
+    v.shadow_fresh = 0;
+    if (!v.ball_count) return;
+    gl.BindFramebuffer(GL_FRAMEBUFFER, v.shadow_target);
+    gl.Viewport(0, 0, SHADOW_SIZE, SHADOW_SIZE);
+    gl.Enable(GL_DEPTH_TEST);
+    gl.Enable(GL_POLYGON_OFFSET_FILL);
+    gl.PolygonOffset(1.5f, 2.0f);
+    gl.UseProgram(v.ball_shadow_program);
+    gl.UniformMatrix4fv(0, 1, 0, v.shadow_transform);
+    gl.DrawArraysInstanced(GL_TRIANGLES, 0, BALL_VERTICES, (i32)v.ball_count);
+    gl.Disable(GL_POLYGON_OFFSET_FILL);
+    gl.Disable(GL_DEPTH_TEST);
+}
+
+/* ---------------------------------------------------------------- physics */
+
+static const Pool POOL = { { -2.48f, -0.88f }, { 1.48f, 0.38f }, 0.36f };   /* WAVE_ORIGIN, WAVE_SIZE and WATER_LEVEL in viewer.glsl */
+
+static void throw_ball(const float from[3], const float velocity[3]) {
+    Ball *b = &v.balls[v.next_ball];
+    *b = (Ball){ .radius = 0.11f, .density = 650.0f, .orientation = { 0, 0, 0, 1 } };   /* wood: it floats, two thirds under */
+    for (int i = 0; i < 3; i++) b->position[i] = from[i], b->velocity[i] = velocity[i];
+    for (int i = 0; i < 3; i++) v.previous_balls[v.next_ball][i] = from[i];
+    for (int i = 0; i < 4; i++) v.previous_balls[v.next_ball][3 + i] = b->orientation[i];
+    v.wake[v.next_ball][0] = v.wake[v.next_ball][1] = 0;
+    v.next_ball = (v.next_ball + 1) % MAX_BALLS;   /* past the limit, the oldest goes */
+    if (v.ball_count < MAX_BALLS) v.ball_count++;
+}
+
+/* Steps the balls at a fixed rate, and notes the water each one pushes aside for the waves. */
+static void simulate_balls(float seconds) {
+    for (u32 i = 0; i < v.ball_count; i++) {
+        for (int k = 0; k < 3; k++) v.previous_balls[i][k] = v.balls[i].position[k];
+        for (int k = 0; k < 4; k++) v.previous_balls[i][3 + k] = v.balls[i].orientation[k];
+    }
+    if (seconds < v.physics_time || seconds - v.physics_time > 0.25f) v.physics_time = seconds;   /* the clock restarted, or a long stall */
+    for (; v.physics_time + PHYSICS_STEP <= seconds; v.physics_time += PHYSICS_STEP) {
+        float before[MAX_BALLS], falling[MAX_BALLS];
+        for (u32 i = 0; i < v.ball_count; i++) before[i] = ball_submerged_volume(&v.balls[i], &POOL), falling[i] = v.balls[i].velocity[1];
+        physics_step(v.balls, v.ball_count, &v.bvh, &POOL, PHYSICS_STEP);
+        for (u32 i = 0; i < v.ball_count; i++) {
+            /* water the ball pushes aside, spread over a patch twice its width, and air where it plunges in */
+            float displaced = ball_submerged_volume(&v.balls[i], &POOL) - before[i], r = v.balls[i].radius;
+            v.wake[i][0] -= displaced / (3.14159265f * 4 * r * r) * 3.0f;
+            if (before[i] == 0 && displaced > 0 && falling[i] < -1.0f) v.wake[i][1] += -falling[i] * 2.0f;
+        }
+    }
+
+    float data[MAX_BALLS][24];   /* matches Ball in viewer.glsl */
+    for (u32 i = 0; i < v.ball_count; i++) {
+        const Ball *b = &v.balls[i];
+        static const float COLORS[4][3] = { { 0.55f, 0.12f, 0.08f }, { 0.12f, 0.25f, 0.5f }, { 0.6f, 0.45f, 0.1f }, { 0.15f, 0.4f, 0.18f } };
+        float row[24] = { b->position[0], b->position[1], b->position[2], b->radius,
+                          b->orientation[0], b->orientation[1], b->orientation[2], b->orientation[3],
+                          v.previous_balls[i][0], v.previous_balls[i][1], v.previous_balls[i][2], 0,
+                          v.previous_balls[i][3], v.previous_balls[i][4], v.previous_balls[i][5], v.previous_balls[i][6],
+                          COLORS[i % 4][0], COLORS[i % 4][1], COLORS[i % 4][2], 0,
+                          v.wake[i][0], v.wake[i][1], 0, 0 };
+        memcpy(data[i], row, sizeof row);
+    }
+    gl.BindBuffer(GL_SHADER_STORAGE_BUFFER, v.ball_buffer);
+    gl.BufferSubData(GL_SHADER_STORAGE_BUFFER, 0, (i64)(v.ball_count * sizeof data[0]), data);
+    for (u32 i = 0; i < v.ball_count; i++) v.wake[i][0] = v.wake[i][1] = 0;   /* handed to the waves this frame */
+}
+
+static void throw_from_camera(void) {   /* F throws a ball where the camera looks */
+    static u8 was_down;
+    if (input.down[KEY_F] && !was_down) {
+        float forward[3], right[3], up[3], from[3], velocity[3];
+        camera_axes(forward, right, up);
+        for (int i = 0; i < 3; i++) from[i] = v.camera[i] + forward[i] * 0.4f, velocity[i] = forward[i] * 7.0f + up[i] * 1.0f;
+        throw_ball(from, velocity);
+    }
+    was_down = input.down[KEY_F];
 }
 
 static void update_probes(void) {
@@ -602,6 +701,14 @@ static void simulate_water(float seconds) {
         gl.Disable(GL_BLEND);
         v.wave_current = next;
     }
+    if (v.ball_count) {   /* this frame's wakes, uploaded with the balls */
+        gl.UseProgram(v.wake_program);
+        gl.BindFramebuffer(GL_FRAMEBUFFER, v.wave_target[v.wave_current]);
+        gl.Viewport(0, 0, WAVE_WIDTH, WAVE_HEIGHT);
+        gl.Enable(GL_BLEND);
+        gl.DrawArrays(GL_POINTS, 0, (i32)v.ball_count);
+        gl.Disable(GL_BLEND);
+    }
 }
 
 /* The fountain's drops, see-through, blended over the lit image and hidden behind what is nearer. */
@@ -649,6 +756,8 @@ static void render_frame(float seconds) {
     gl.BindBuffer(GL_UNIFORM_BUFFER, v.uniform_buffer);
     gl.BufferSubData(GL_UNIFORM_BUFFER, 0, sizeof v.uniforms, &v.uniforms);
     if (v.sun_changed) render_sun_dependent();
+    simulate_balls(seconds);
+    update_moving_shadows();
     if (v.features & INDIRECT) update_probes();
     simulate_water(seconds);
 
@@ -662,6 +771,11 @@ static void render_frame(float seconds) {
     gl.UniformMatrix4fv(0, 1, 0, v.uniforms.view_projection);
     bind(3, GL_TEXTURE_2D, v.wave[v.wave_current]);
     draw_scene(0);
+    if (v.ball_count) {
+        gl.UseProgram(v.ball_program);
+        gl.UniformMatrix4fv(0, 1, 0, v.uniforms.view_projection);
+        gl.DrawArraysInstanced(GL_TRIANGLES, 0, BALL_VERTICES, (i32)v.ball_count);
+    }
     gl.Disable(GL_DEPTH_TEST);
 
     gl.UseProgram(v.occlusion_program);
@@ -715,6 +829,7 @@ static void render_frame(float seconds) {
     bind(0, GL_TEXTURE_2D, v.lit);
     bind(1, GL_TEXTURE_2D, v.history[current ^ 1]);
     bind(2, GL_TEXTURE_2D, v.depth);
+    bind(3, GL_TEXTURE_2D, v.motion);
     fullscreen(v.history_target[current], v.width, v.height);
     v.history_valid = 1;
 
@@ -986,6 +1101,13 @@ int viewer_main(const char *scene_path, int screenshot, int validate) {
     print_milliseconds("Ready after ", now_seconds() - start);
 
     if (screenshot) {
+        /* balls dropped into the pool and on to the courtyard floor, settled by the time the pool views come */
+        static const float DROPS[6][3] = { { 0.6f, 2.0f, -0.3f }, { 1.1f, 3.0f, -0.6f }, { -1.6f, 2.5f, -0.2f },
+                                           { 0.8f, 1.5f, 1.6f }, { 1.4f, 2.2f, -1.9f }, { -0.1f, 2.8f, 0.0f } };
+        for (int i = 0; i < 6; i++) {
+            float still[3] = { 0.3f * (float)(i % 3) - 0.3f, 0, 0.2f };
+            throw_ball(DROPS[i], still);
+        }
         for (u32 i = 0; i < sizeof VIEWPOINTS / sizeof VIEWPOINTS[0]; i++) {
             place_camera(&VIEWPOINTS[i]);
             double frame_start = 0;
@@ -1040,7 +1162,7 @@ int viewer_main(const char *scene_path, int screenshot, int validate) {
         }
         print(v.shown_count ? "Frames go straight from the GPU to the screen\n" : "Frames are copied through the CPU\n");
         print("WASD move, Q/E down/up, Shift faster, drag to look, arrow keys move the sun,\n"
-              "1-7 switch shadows, ambient occlusion, indirect light, bloom, anti-aliasing, fog, reflections. F12 screenshot, Esc quit.\n");
+              "1-7 switch shadows, ambient occlusion, indirect light, bloom, anti-aliasing, fog, reflections. F throws a ball, F12 screenshot, Esc quit.\n");
         place_camera(&VIEWPOINTS[0]);
         double last = now_seconds(), fps_timer = last;
         float smooth_dt = 1.0f / 60.0f;
@@ -1053,6 +1175,7 @@ int viewer_main(const char *scene_path, int screenshot, int validate) {
             /* moving by a smoothed frame time keeps motion even when one frame is late */
             smooth_dt += ((dt > 0.1f ? 0.1f : dt) - smooth_dt) * 0.1f;
             move_camera(smooth_dt);
+            throw_from_camera();
             toggle_features();
             v.exposure_adaptation = 1.0f - 1.0f / (1.0f + 3.0f * dt);   /* settles in about a second */
             int slot = v.shown_count ? window_free_buffer() : -1;

@@ -536,6 +536,7 @@ float antialiased_roughness(vec3 n, float roughness) {
 }
 layout(location = 0) out vec4 out_albedo_metallic;
 layout(location = 1) out vec4 out_normal_roughness;
+layout(location = 2) out vec4 out_motion;   /* a: 1 where something moved; xy: where it was on screen last frame */
 
 mat3 cotangent_frame(vec3 n, vec3 p, vec2 texcoord) {
     vec3 dp1 = dFdx(p), dp2 = dFdy(p);
@@ -603,6 +604,7 @@ void main() {
     if (material.z == -2.0) {   /* the lantern: lighting reads roughness above 1 as glowing */
         out_albedo_metallic = vec4(base_color_factor.rgb, 0.0);
         out_normal_roughness = vec4(normalize(world_normal), 2.0);
+        out_motion = vec4(0.0);
         return;
     }
     if (material.z < 0.0) {   /* water: dark, nearly a mirror; reflections and Fresnel do the rest */
@@ -614,6 +616,7 @@ void main() {
         vec3 n = normalize(water_normal(world_position.xz, time) + vec3(-foam.y, 0.0, -foam.z));
         out_albedo_metallic = vec4(mix(water, vec3(0.65, 0.67, 0.65), clamp(foam.x, 0.0, 1.0) * 0.85), 0.0);
         out_normal_roughness = vec4(n, antialiased_roughness(n, mix(material.y, 0.5, clamp(foam.x, 0.0, 1.0))));
+        out_motion = vec4(0.0);
         return;
     }
     vec3 n = normalize(world_normal);
@@ -640,6 +643,7 @@ void main() {
     if (foliage) base.rgb = mix(base.rgb, brightness * vec3(0.55, 1.35, 0.35) * 3.0, dull);
     out_albedo_metallic = vec4(base.rgb, metallic_roughness.x);
     out_normal_roughness = foliage ? vec4(n, -max(filtered, 0.55)) : vec4(n, max(filtered, 0.04));
+    out_motion = vec4(0.0);   /* the scene stands still: the anti-aliasing reprojects it from depth */
 }
 #endif
 
@@ -1116,6 +1120,7 @@ void main() {
 layout(binding = 0) uniform sampler2D current_map;
 layout(binding = 1) uniform sampler2D history_map;
 layout(binding = 2) uniform sampler2D depth_map;
+layout(binding = 3) uniform sampler2D motion_map;
 layout(location = 0) uniform int history_valid;
 layout(location = 1) uniform vec3 jitter;   /* where this frame's samples sit, in pixels from each pixel's centre */
 in vec2 uv;
@@ -1175,7 +1180,9 @@ void main() {
     vec2 closest_uv = (vec2(closest_pixel) + 0.5) * resolution.zw;
     vec4 previous = previous_view_projection * vec4(world_from_depth(closest_uv, closest), 1.0);
     /* the depth there was drawn nudged by the jitter; undo it so a still scene reads its history in place */
-    vec2 history_uv = uv - (closest_uv + jitter.xy * resolution.zw - (previous.xy / previous.w * 0.5 + 0.5));
+    vec4 motion = texelFetch(motion_map, closest_pixel, 0);   /* moving things say where they were themselves */
+    vec2 was = motion.a > 0.0 ? motion.xy : previous.xy / previous.w * 0.5 + 0.5;
+    vec2 history_uv = uv - (closest_uv + jitter.xy * resolution.zw - was);
 
     mean /= 9.0;
     vec3 deviation = sqrt(max(square / 9.0 - mean * mean, 0.0)) * 1.25;
@@ -1334,7 +1341,9 @@ void main() {
 #ifdef IMPACT_VERTEX
 /* Each spout drop that met the water during this step pushes a crater into the wave grid. */
 layout(location = 0) uniform float step_end;
+out vec2 strength;   /* depth of the crater, air driven in */
 void main() {
+    strength = vec2(0.004, 0.3);   /* a crater 4 mm deep at the centre, spread over a few cells */
     uint droplet = uint(gl_VertexID);
     vec3 velocity0;
     float flight;
@@ -1347,13 +1356,13 @@ void main() {
 #endif
 
 #ifdef IMPACT_FRAGMENT
+in vec2 strength;
 out vec4 push;
-const float CRATER_DEPTH = 0.004;   /* metres at the centre, spread over a few cells */
 void main() {
     vec2 d = gl_PointCoord * 2.0 - 1.0;
     float r2 = dot(d, d), w = exp(-3.0 * r2);
     /* a crater with the water it pushed aside heaped round its rim: no water made or lost */
-    push = vec4(-CRATER_DEPTH * (1.0 - 3.0 * r2) * w, 0.0, 0.3 * w, 0.0);   /* and air driven into the water */
+    push = vec4(-strength.x * (1.0 - 3.0 * r2) * w, 0.0, strength.y * w, 0.0);   /* and air driven into the water */
 }
 #endif
 
@@ -1398,5 +1407,66 @@ void main() {
                              shadow_map, light_shadows, irradiance_atlas, distance_atlas);
     }
     imageStore(reflections, cell, vec4(radiance, 1.0));
+}
+#endif
+
+#if defined(BALL_VERTEX) || defined(BALL_FRAGMENT) || defined(WAKE_VERTEX)
+struct Ball { vec4 position; vec4 orientation; vec4 previous_position; vec4 previous_orientation; vec4 color; vec4 wake; };   /* position.w: radius */
+layout(std430, binding = 7) readonly buffer Balls { Ball balls[]; };   /* filled by simulate_balls in viewer.c */
+#endif
+
+#ifdef BALL_VERTEX
+/* The physics' balls, each a sphere built from the vertex number alone. */
+layout(location = 0) uniform mat4 transform;
+out vec3 world_normal, local_normal;
+out vec4 previous_clip;
+flat out int ball;
+const int BALL_SLICES = 24, BALL_STACKS = 16;   /* BALL_VERTICES in viewer.c */
+vec3 rotate(vec4 q, vec3 v) { return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v); }
+void main() {
+    const ivec2 CORNERS[6] = ivec2[6](ivec2(0, 0), ivec2(1, 0), ivec2(1, 1), ivec2(0, 0), ivec2(1, 1), ivec2(0, 1));
+    int quad = gl_VertexID / 6;
+    ivec2 at = ivec2(quad % BALL_SLICES, quad / BALL_SLICES) + CORNERS[gl_VertexID % 6];
+    float around = float(at.x) / float(BALL_SLICES) * 2.0 * PI, down = float(at.y) / float(BALL_STACKS) * PI;
+    local_normal = vec3(sin(down) * cos(around), cos(down), sin(down) * sin(around));
+    Ball b = balls[gl_InstanceID];
+    ball = gl_InstanceID;
+    world_normal = rotate(b.orientation, local_normal);
+    previous_clip = previous_view_projection * vec4(b.previous_position.xyz + rotate(b.previous_orientation, local_normal) * b.position.w, 1.0);
+    gl_Position = transform * vec4(b.position.xyz + world_normal * b.position.w, 1.0);
+}
+#endif
+
+#ifdef BALL_FRAGMENT
+/* Painted wooden balls: a pale band round the middle and a spot on top, so their turning shows. */
+in vec3 world_normal, local_normal;
+in vec4 previous_clip;
+flat in int ball;
+layout(location = 0) out vec4 out_albedo_metallic;
+layout(location = 1) out vec4 out_normal_roughness;
+layout(location = 2) out vec4 out_motion;
+void main() {
+    vec3 paint = balls[ball].color.rgb;
+    float band = 1.0 - smoothstep(0.1, 0.13, abs(local_normal.y)), spot = smoothstep(0.93, 0.95, local_normal.y);
+    out_albedo_metallic = vec4(mix(paint, vec3(0.75, 0.7, 0.6), max(band, spot)), 0.0);
+    out_normal_roughness = vec4(normalize(world_normal), 0.4);
+    out_motion = vec4(previous_clip.xy / previous_clip.w * 0.5 + 0.5, 0.0, 1.0);
+}
+#endif
+
+#ifdef BALL_SHADOW_FRAGMENT
+void main() {}
+#endif
+
+#ifdef WAKE_VERTEX
+/* Each ball in the pool pushes its wake into the wave grid: the water it moved aside this frame,
+   and air where it plunged in. */
+out vec2 strength;
+void main() {
+    Ball b = balls[gl_VertexID];
+    strength = b.wake.xy;
+    gl_PointSize = 4.0 * b.position.w / (WAVE_SIZE.x / float(WAVE_CELLS.x));   /* twice the ball's width */
+    bool stirring = b.wake.x != 0.0 || b.wake.y != 0.0;
+    gl_Position = stirring ? vec4((b.position.xz - WAVE_ORIGIN) / WAVE_SIZE * 2.0 - 1.0, 0.0, 1.0) : vec4(2.0, 2.0, 2.0, 1.0);
 }
 #endif

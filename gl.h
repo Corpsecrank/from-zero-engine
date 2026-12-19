@@ -75,6 +75,7 @@ typedef void (*DebugCallback)(u32 source, u32 type, u32 id, u32 severity, i32 le
     X(void, ActiveTexture, (u32)) \
     X(void, TexStorage2D, (u32, i32, u32, i32, i32)) \
     X(void, TexStorage3D, (u32, i32, u32, i32, i32, i32)) \
+    X(void, CopyImageSubData, (u32, u32, i32, i32, i32, i32, u32, u32, i32, i32, i32, i32, i32, i32, i32)) \
     X(void, FramebufferTextureLayer, (u32, u32, u32, i32, i32)) \
     X(void, TexSubImage2D, (u32, i32, i32, i32, i32, i32, u32, u32, const void *)) \
     X(void, TexParameteri, (u32, u32, i32)) \

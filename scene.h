@@ -43,6 +43,12 @@ typedef struct { BvhNode *nodes; BvhTriangle *triangles; u32 node_count, triangl
 #define BVH_MAX_DEPTH 40
 
 void build_bvh(const Scene *scene, const u8 *skip_primitive, Bvh *bvh);
+
+/* physics.c */
+typedef struct { float position[3], velocity[3], spin[3], orientation[4], radius, density; } Ball;   /* orientation: x, y, z, w */
+typedef struct { float min[2], max[2], level; } Pool;   /* the water: its extent on x and z, and its surface height */
+void physics_step(Ball *balls, u32 count, const Bvh *bvh, const Pool *pool, float dt);
+float ball_submerged_volume(const Ball *ball, const Pool *pool);
 void load_gltf(const char *path, Scene *scene);   /* fails with a message on anything it cannot read */
 int decode_png(const u8 *file, u64 size, Image *image);
 int decode_jpeg(const u8 *file, u64 size, Image *image);
