@@ -1,5 +1,6 @@
 /* The scene viewer: a glTF scene loaded by our own decoders and lit by the
-   OpenGL renderer in viewer.c. Linux only for now. */
+   OpenGL renderer in viewer.c. Linux only so far: it needs read_file and the
+   window's GPU buffers, which only linux.c supplies. */
 #ifndef SCENE_H
 #define SCENE_H
 

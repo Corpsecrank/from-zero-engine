@@ -13,7 +13,10 @@ extern void _exit(int code) __attribute__((noreturn));
 extern void *mmap(void *address, u64 length, int protection, int flags, int fd, i64 offset);
 extern int munmap(void *address, u64 length);
 
-void write_output(int to_error, const char *text, u64 length) { write(to_error ? 2 : 1, text, length); }
+void write_output(int to_error, const char *text, u64 length) {
+    /* lint-allow(ignored-return): console output is best effort, as in linux.c and windows.c; a failed write has nowhere to be reported */
+    write(to_error ? 2 : 1, text, length);
+}
 
 int write_file(const char *path, const u8 *bytes, u64 count) {
     int fd = open(path, 0x1 | 0x200 | 0x400 /* write, create, truncate */, 0644);
