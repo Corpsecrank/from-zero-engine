@@ -1514,6 +1514,7 @@ int viewer_main(const char *scene_path, int screenshot, int validate, int own, i
             v.shown_count++;
         }
         print(v.shown_count ? "Frames go straight from the GPU to the screen\n" : "Frames are copied through the CPU\n");
+        audio_start();
         double last = now_seconds(), fps_timer = last;
         float smooth_dt = 1.0f / 60.0f;
         u32 frames = 0, shots = 0;
@@ -1526,6 +1527,9 @@ int viewer_main(const char *scene_path, int screenshot, int validate, int own, i
             smooth_dt += ((dt > 0.1f ? 0.1f : dt) - smooth_dt) * 0.1f;
             game_update(smooth_dt);
             memcpy(v.was_down, input.down, sizeof v.was_down);
+            float forward[3], right[3], up[3];
+            camera_axes(forward, right, up);
+            audio_mix(v.camera, right);
             v.exposure_adaptation = 1.0f - 1.0f / (1.0f + 3.0f * dt);   /* settles in about a second */
             int slot = v.shown_count ? window_free_buffer() : -1;
             if (slot >= 0) v.output_target = v.shown_target[slot];

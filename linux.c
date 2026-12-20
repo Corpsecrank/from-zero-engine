@@ -8,8 +8,8 @@
    ====================================================================== */
 
 enum {
-    SYS_WRITE = 1, SYS_CLOSE = 3, SYS_LSEEK = 8, SYS_MUNMAP = 11, SYS_POLL = 7, SYS_MMAP = 9, SYS_SOCKET = 41,
-    SYS_CONNECT = 42, SYS_SENDMSG = 46, SYS_RECVMSG = 47, SYS_FTRUNCATE = 77,
+    SYS_READ = 0, SYS_WRITE = 1, SYS_CLOSE = 3, SYS_LSEEK = 8, SYS_MUNMAP = 11, SYS_POLL = 7, SYS_MMAP = 9, SYS_SOCKET = 41,
+    SYS_CONNECT = 42, SYS_SENDTO = 44, SYS_SENDMSG = 46, SYS_RECVMSG = 47, SYS_FTRUNCATE = 77,
     SYS_CLOCK_GETTIME = 228, SYS_EXIT_GROUP = 231, SYS_OPENAT = 257, SYS_MEMFD_CREATE = 319
 };
 
@@ -510,6 +510,153 @@ int window_wait(void) {
 void window_present(const u32 *pixels, u32 width, u32 height) {
     if (!window_buffer_count) create_buffers();
     present(pixels, width, height, window_free_buffer());
+}
+
+/* ======================================================================
+   Sound: a PulseAudio client over its native protocol, by hand (PipeWire speaks it too)
+   Every packet is a 20-byte descriptor (length, channel, offset high and low, flags, all
+   big-endian), then either a command as tagged values or, on a stream's channel, the samples.
+   ====================================================================== */
+
+enum { PULSE_ERROR = 0, PULSE_REPLY = 2, PULSE_CREATE_PLAYBACK_STREAM = 3, PULSE_AUTH = 8, PULSE_SET_CLIENT_NAME = 9, PULSE_REQUEST = 61,
+       PULSE_VERSION = 35, PULSE_COMMANDS = 0xFFFFFFFFu };
+
+static struct {
+    int socket;
+    u32 channel, wanted, tag;   /* wanted: bytes the server has asked for and not yet had */
+    u8 out[2048], in[4096];
+    u32 out_size;
+} pulse;
+
+static void put_be32(u8 *at, u32 value) { at[0] = (u8)(value >> 24), at[1] = (u8)(value >> 16), at[2] = (u8)(value >> 8), at[3] = (u8)value; }
+static u32 get_be32(const u8 *at) { return (u32)at[0] << 24 | (u32)at[1] << 16 | (u32)at[2] << 8 | at[3]; }
+static void tag_byte(u8 value) { pulse.out[pulse.out_size++] = value; }
+static void tag_u32(u32 value) { tag_byte('L'), put_be32(pulse.out + pulse.out_size, value), pulse.out_size += 4; }
+static void tag_bool(int value) { tag_byte(value ? '1' : '0'); }
+static void tag_bytes(const void *bytes, u32 count) {
+    tag_byte('x'), put_be32(pulse.out + pulse.out_size, count), pulse.out_size += 4;
+    memcpy(pulse.out + pulse.out_size, bytes, count), pulse.out_size += count;
+}
+static void tag_proplist(const char *key, const char *value) {   /* one property, as the commands here need */
+    tag_byte('P'), tag_byte('t');
+    for (const char *c = key; *c; c++) tag_byte((u8)*c);
+    tag_byte(0);
+    u32 length = (u32)text_length(value) + 1;
+    tag_u32(length), tag_bytes(value, length);
+    tag_byte('N');
+}
+
+static void pulse_begin(u32 command) {
+    pulse.out_size = 20;
+    tag_u32(command), tag_u32(pulse.tag++);
+}
+
+static int send_all(const u8 *bytes, u64 count) {   /* without SIGPIPE: a sound server that went away must not end the game */
+    while (count) {
+        i64 sent = system_call(SYS_SENDTO, pulse.socket, (i64)bytes, (i64)count, 0x4000 /* MSG_NOSIGNAL */, 0, 0);
+        if (sent <= 0) return 0;
+        bytes += sent, count -= (u64)sent;
+    }
+    return 1;
+}
+
+static int pulse_write(u32 channel, const void *payload, u32 size) {
+    u8 descriptor[20] = { 0 };
+    put_be32(descriptor, size), put_be32(descriptor + 4, channel);
+    return send_all(descriptor, 20) && send_all(payload, size);
+}
+
+static int pulse_send(void) { return pulse_write(PULSE_COMMANDS, pulse.out + 20, pulse.out_size - 20); }
+
+static int read_all(int fd, u8 *bytes, u64 count) {
+    while (count) {
+        i64 got = SYSCALL(SYS_READ, fd, bytes, count);
+        if (got <= 0) return 0;
+        bytes += got, count -= (u64)got;
+    }
+    return 1;
+}
+
+/* Reads one packet; returns its command (requests are counted here), or -1 when the connection
+   failed. Samples the server sends back, which a playback stream never gets, are skipped. */
+static i64 pulse_receive(void) {
+    u8 descriptor[20];
+    if (!read_all(pulse.socket, descriptor, 20)) return -1;
+    u32 size = get_be32(descriptor), kept = size < sizeof pulse.in ? size : sizeof pulse.in;
+    if (!read_all(pulse.socket, pulse.in, kept)) return -1;
+    for (u32 skipped = kept; skipped < size; skipped++)
+        if (!read_all(pulse.socket, descriptor, 1)) return -1;
+    if (get_be32(descriptor + 4) != PULSE_COMMANDS || kept < 10) return 0;
+    u32 command = get_be32(pulse.in + 1);
+    if (command == PULSE_REQUEST && kept >= 20 && get_be32(pulse.in + 11) == pulse.channel) pulse.wanted += get_be32(pulse.in + 16);
+    return command;
+}
+
+static int pulse_command(void) {   /* sends the command built and waits for its reply */
+    if (!pulse_send()) return 0;
+    for (;;) {
+        i64 command = pulse_receive();
+        if (command < 0 || command == PULSE_ERROR) return 0;
+        if (command == PULSE_REPLY) return 1;
+    }
+}
+
+int sound_device_open(u32 rate) {
+    const char *runtime = find_environment("XDG_RUNTIME_DIR"), *home = find_environment("HOME");
+    if (!runtime || text_length(runtime) + 14 > 108) return 0;
+    struct { u16 family; char path[108]; } address = { 1 /* AF_UNIX */, { 0 } };
+    append_text(append_text(address.path, runtime), "/pulse/native");
+    pulse.socket = (int)SYSCALL(SYS_SOCKET, 1, 1 | 0x80000 /* SOCK_STREAM | SOCK_CLOEXEC */, 0);
+    if (pulse.socket < 0 || SYSCALL(SYS_CONNECT, pulse.socket, &address, sizeof address) < 0) return 0;
+
+    u8 cookie[256] = { 0 };   /* PipeWire takes any; PulseAudio itself wants the user's */
+    if (home && text_length(home) < 480) {
+        char cookie_path[512];
+        u64 cookie_size = 0;
+        *append_text(append_text(cookie_path, home), "/.config/pulse/cookie") = 0;
+        const u8 *file = read_file(cookie_path, &cookie_size);
+        if (file && cookie_size >= 256) memcpy(cookie, file, 256);
+    }
+    pulse_begin(PULSE_AUTH);
+    tag_u32(PULSE_VERSION), tag_bytes(cookie, 256);
+    if (!pulse_command()) return 0;
+    pulse_begin(PULSE_SET_CLIENT_NAME);
+    tag_proplist("application.name", "Scratch Engine");
+    if (!pulse_command()) return 0;
+
+    u32 frame_bytes = 8, latency_bytes = rate / 1000 * 80 * frame_bytes;   /* 80 ms: frames at 60 a second keep it fed */
+    pulse_begin(PULSE_CREATE_PLAYBACK_STREAM);
+    tag_byte('a'), tag_byte(5 /* float32le */), tag_byte(2), put_be32(pulse.out + pulse.out_size, rate), pulse.out_size += 4;
+    tag_byte('m'), tag_byte(2), tag_byte(1 /* front left */), tag_byte(2 /* front right */);
+    tag_u32(0xFFFFFFFFu), tag_byte('N');   /* the default sink */
+    tag_u32(0xFFFFFFFFu), tag_bool(0);      /* maximum length: the server's; not corked */
+    tag_u32(latency_bytes), tag_u32(0xFFFFFFFFu), tag_u32(0xFFFFFFFFu), tag_u32(0);   /* target length, prebuffer, minimum request, sync group */
+    tag_byte('v'), tag_byte(2);
+    for (int i = 0; i < 2; i++) put_be32(pulse.out + pulse.out_size, 0x10000 /* full volume */), pulse.out_size += 4;
+    for (int i = 0; i < 7; i++) tag_bool(0);   /* no remap, remix, fixed format, rate or channels, no move, variable rate */
+    tag_bool(0), tag_bool(1);                 /* not muted; adjust latency */
+    tag_proplist("media.name", "Scratch Engine");
+    tag_bool(0), tag_bool(0);                 /* volume set, early requests */
+    tag_bool(0), tag_bool(0), tag_bool(0);    /* muted set, don't inhibit suspend, fail on suspend */
+    tag_bool(0), tag_bool(0);                 /* relative volume, passthrough */
+    tag_byte('B'), tag_byte(0);               /* no formats beyond the sample spec */
+    if (!pulse_command()) return 0;
+    pulse.channel = get_be32(pulse.in + 11);
+    pulse.wanted = get_be32(pulse.in + 21);
+    return 1;
+}
+
+u32 sound_device_wanted(void) {   /* the server's requests come in as it plays */
+    struct { i32 fd; i16 events, revents; } watch = { pulse.socket, 1 /* POLLIN */, 0 };
+    while (pulse.socket > 0 && SYSCALL(SYS_POLL, &watch, 1, 0) > 0)
+        if (pulse_receive() < 0) pulse.socket = 0;
+    return pulse.socket > 0 ? pulse.wanted / 8 : 0;
+}
+
+void sound_device_write(const float *frames, u32 count) {
+    if (pulse.socket <= 0) return;
+    if (!pulse_write(pulse.channel, frames, count * 8)) pulse.socket = 0;
+    pulse.wanted -= count * 8 < pulse.wanted ? count * 8 : pulse.wanted;
 }
 
 /* ======================================================================

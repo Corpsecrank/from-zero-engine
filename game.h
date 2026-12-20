@@ -37,6 +37,14 @@ void object_place(u32 object, const float position[3], const float orientation[4
 void object_where(u32 object, float position[3], float orientation[4]);
 void object_throw(u32 object, const float velocity[3], const float spin[3]);   /* the physics moves it from here, as a box round the model */
 
+/* sound: mono clips mixed in stereo. A placed sound is quieter further from the camera and pans
+   as it turns; one without a position plays evenly in both ears. */
+u32 sound_load(const char *path);                                  /* a 16-bit PCM WAV file */
+u32 sound_create(const float *samples, u32 count, u32 rate);       /* mono samples within -1..1, copied */
+u32 sound_play(u32 sound, const float *position, float volume, int loop);   /* position 0: not placed. Returns a voice */
+void sound_move(u32 voice, const float position[3]);               /* a voice that has finished is left alone */
+void sound_stop(u32 voice);
+
 /* the renderer's effects, each one bit */
 enum { SHADOWS = 1, AMBIENT_OCCLUSION = 2, INDIRECT = 4, BLOOM = 8, ANTI_ALIASING = 16, FOG = 32, REFLECTIONS = 64, LENS = 128,
        ALL_EFFECTS = 255 };

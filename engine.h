@@ -78,6 +78,11 @@ void window_fullscreen(void);                         /* call right after window
 int window_add_gpu_buffer(const GpuBuffer *buffer);   /* its index, or -1 if the desktop cannot take GPU buffers */
 int window_free_buffer(void);                         /* one the desktop is not showing; there is one after window_wait */
 void window_present_gpu(int index);
+
+/* Sound out, as interleaved left and right floats (linux.c). */
+int sound_device_open(u32 rate);                           /* 0 when there is no sound server */
+u32 sound_device_wanted(void);                             /* frames it can take now */
+void sound_device_write(const float *frames, u32 count);
 void *read_file(const char *path, u64 *size);   /* Linux only so far, like the scene viewer that needs it */
 void *allocate_memory(u64 size);                /* zeroed */
 void release_memory(void *memory, u64 size);
