@@ -27,6 +27,16 @@ void sun_where(float *elevation, float *azimuth);
 void ball_throw(const float from[3], const float velocity[3]);
 void crate_throw(const float from[3], const float velocity[3], const float spin[3]);
 
+/* objects: models from glTF files, placed in the world. ponytail: models load only in game_start,
+   before the scene goes to the GPU; loading later needs buffers of their own. Objects are lit
+   and cast the sun's shadow, but are not in the reflections' ray tracing or the bounce light,
+   and balls and crates pass through those the game places (thrown ones collide). */
+u32 model_load(const char *path);                                    /* fails on a file it cannot read */
+u32 object_add(u32 model, const float position[3], float scale);     /* up to 64; scale: the same on every axis */
+void object_place(u32 object, const float position[3], const float orientation[4]);   /* orientation: a quaternion x, y, z, w; takes it back from the physics */
+void object_where(u32 object, float position[3], float orientation[4]);
+void object_throw(u32 object, const float velocity[3], const float spin[3]);   /* the physics moves it from here, as a box round the model */
+
 /* the renderer's effects, each one bit */
 enum { SHADOWS = 1, AMBIENT_OCCLUSION = 2, INDIRECT = 4, BLOOM = 8, ANTI_ALIASING = 16, FOG = 32, REFLECTIONS = 64, LENS = 128,
        ALL_EFFECTS = 255 };

@@ -845,6 +845,7 @@ void load_gltf(const char *path, Scene *scene) {
     json.used = 0;
     gltf.root = parse_value(0);
     gltf.scene = scene;
+    gltf.buffer_count = 0;   /* a second file starts its buffers afresh */
     *scene = (Scene){ 0 };
 
     char file_path[1024];

@@ -33,6 +33,9 @@ __asm__(".section .rodata\n.global viewer_glsl\n.hidden viewer_glsl\nviewer_glsl
 #define PHYSICS_STEP (1.0f / 240.0f)
 #define BALL_VERTICES (24 * 16 * 6)   /* BALL_SLICES * BALL_STACKS quads in viewer.glsl */
 #define MAX_CRATES 16
+#define MAX_MODELS 16
+#define MAX_OBJECTS 64
+#define OBJECT_DENSITY 500.0f   /* a thrown object weighs as light wood, so it floats */
 #define WAVE_WIDTH 512          /* the pool's wave grid; matches WAVE_CELLS in viewer.glsl */
 #define WAVE_HEIGHT 163
 #define WAVE_STEP (1.0f / 240.0f)
@@ -56,8 +59,19 @@ static const struct { float position[3], color[3]; int fire; } LIGHTS[] = {
 };
 #define LIGHT_COUNT (sizeof LIGHTS / sizeof LIGHTS[0])
 
+typedef struct { u32 first_primitive, primitive_count; float centre[3], half[3]; } Model;   /* centre, half: its bounding box */
+typedef struct {
+    u32 model, thrown;
+    float position[3], orientation[4], scale, previous[16];   /* previous: its matrix last frame, for motion vectors */
+    Crate body;   /* while thrown: the box the physics moves */
+} Object;
+
 static struct {
     Scene scene;
+    u32 scene_primitives, uploaded;   /* the scene's own primitives come first; models' follow */
+    Model models[MAX_MODELS];
+    Object objects[MAX_OBJECTS];
+    u32 model_count, object_count, object_program, object_shadow_program;
     u32 width, height, frame_number, features;
     u32 render_width, render_height;   /* everything before the anti-aliasing, which upscales to width by height */
     u32 vertex_array, vertex_buffer, index_buffer, uniform_buffer, exposure_buffer, readback[2];
@@ -364,6 +378,7 @@ static u32 solid_texture(u8 r, u8 g, u8 b) {
 
 static void upload_scene(void) {
     Scene *s = &v.scene;
+    v.uploaded = 1;
     gl.GenVertexArrays(1, &v.vertex_array);
     gl.BindVertexArray(v.vertex_array);
     gl.GenBuffers(1, &v.vertex_buffer);
@@ -490,7 +505,8 @@ static u32 storage_buffer(u32 binding, u64 size, const void *data) {
 static void create_indirect_lighting(void) {
     Scene *s = &v.scene;
     u8 *skip = allocate_memory(s->primitive_count);
-    for (u32 i = 0; i < s->primitive_count; i++) skip[i] = (u8)s->materials[s->primitives[i].material].alpha_mask;   /* leaves and cut-outs let light through */
+    for (u32 i = 0; i < s->primitive_count; i++)   /* leaves and cut-outs let light through; models are drawn only where objects are */
+        skip[i] = (u8)(s->materials[s->primitives[i].material].alpha_mask || i >= v.scene_primitives);
     Bvh bvh;
     double start = now_seconds();
     build_bvh(s, skip, &bvh);
@@ -571,6 +587,8 @@ static void create_programs(void) {
     v.wake_program = program("WAKE_VERTEX", "IMPACT_FRAGMENT");
     v.crate_program = program("CRATE_VERTEX", "CRATE_FRAGMENT");
     v.crate_shadow_program = program("CRATE_VERTEX", "BALL_SHADOW_FRAGMENT");
+    v.object_program = program("OBJECT_VERTEX", "OBJECT_FRAGMENT");
+    v.object_shadow_program = program("OBJECT_VERTEX", "SHADOW_FRAGMENT");
     v.reflection_program = program("REFLECTION_TRACE_COMPUTE", 0);
     v.wave_program = program("WAVE_COMPUTE", 0);
     v.impact_program = program("IMPACT_VERTEX", "IMPACT_FRAGMENT");
@@ -604,9 +622,9 @@ int viewer_check_shaders(void) {
 
 /* ---------------------------------------------------------------- passes */
 
-static void draw_scene(int shadow_pass) {
+static void draw_primitives(u32 first, u32 count, int shadow_pass) {
     Scene *s = &v.scene;
-    for (u32 i = 0; i < s->primitive_count; i++) {
+    for (u32 i = first; i < first + count; i++) {
         const Primitive *p = &s->primitives[i];
         const Material *m = &s->materials[p->material];
         if (shadow_pass && m->lamp) continue;   /* glass a light shines out through */
@@ -618,6 +636,33 @@ static void draw_scene(int shadow_pass) {
         gl.Uniform4f(1, m->base_color_factor[0], m->base_color_factor[1], m->base_color_factor[2], m->base_color_factor[3]);
         gl.Uniform3f(2, m->metallic, m->roughness, m->water ? -1.0f : m->lamp ? -2.0f : m->alpha_mask ? m->alpha_cutoff : 0.0f);
         gl.DrawElements(GL_TRIANGLES, (i32)p->index_count, GL_UNSIGNED_INT, (const void *)((u64)p->first_index * 4));
+    }
+}
+
+static void draw_scene(int shadow_pass) { draw_primitives(0, v.scene_primitives, shadow_pass); }
+
+static void object_matrix(float m[16], const float position[3], const float q[4], float scale) {
+    float x = q[0], y = q[1], z = q[2], w = q[3];
+    const float rotation[16] = { 1 - 2 * (y * y + z * z), 2 * (x * y + z * w), 2 * (x * z - y * w), 0,
+                                 2 * (x * y - z * w), 1 - 2 * (x * x + z * z), 2 * (y * z + x * w), 0,
+                                 2 * (x * z + y * w), 2 * (y * z - x * w), 1 - 2 * (x * x + y * y), 0, 0, 0, 0, 1 };
+    for (int i = 0; i < 12; i++) m[i] = rotation[i] * scale;
+    for (int i = 0; i < 3; i++) m[12 + i] = position[i];
+    m[15] = 1;
+}
+
+static void draw_objects(u32 program, const float view_projection[16], int shadow_pass) {
+    if (!v.object_count) return;
+    gl.UseProgram(program);
+    for (u32 i = 0; i < v.object_count; i++) {
+        const Object *o = &v.objects[i];
+        float model[16], transform[16];
+        object_matrix(model, o->position, o->orientation, o->scale);
+        multiply(transform, view_projection, model);
+        gl.UniformMatrix4fv(0, 1, 0, transform);
+        gl.UniformMatrix4fv(4, 1, 0, model);
+        gl.UniformMatrix4fv(5, 1, 0, o->previous);
+        draw_primitives(v.models[o->model].first_primitive, v.models[o->model].primitive_count, shadow_pass);
     }
 }
 
@@ -682,7 +727,7 @@ static void draw_bodies(u32 ball_program, u32 crate_program, const float transfo
 
 /* The sun's shadow map: the scene's, copied, with the balls and crates drawn in where they are now. */
 static void update_moving_shadows(void) {
-    u32 moving = v.ball_count + v.crate_count;
+    u32 moving = v.ball_count + v.crate_count + v.object_count;
     if (!moving && !v.shadow_fresh) return;
     gl.CopyImageSubData(v.shadow_static, GL_TEXTURE_2D, 0, 0, 0, 0, v.shadow_map, GL_TEXTURE_2D, 0, 0, 0, 0, SHADOW_SIZE, SHADOW_SIZE, 1);
     v.shadow_fresh = 0;
@@ -693,6 +738,7 @@ static void update_moving_shadows(void) {
     gl.Enable(GL_POLYGON_OFFSET_FILL);
     gl.PolygonOffset(1.5f, 2.0f);
     draw_bodies(v.ball_shadow_program, v.crate_shadow_program, v.shadow_transform);
+    draw_objects(v.object_shadow_program, v.shadow_transform, 1);
     gl.Disable(GL_POLYGON_OFFSET_FILL);
     gl.Disable(GL_DEPTH_TEST);
 }
@@ -726,6 +772,108 @@ void crate_throw(const float from[3], const float velocity[3], const float spin[
     if (v.crate_count < MAX_CRATES) v.crate_count++;
 }
 
+/* ---------------------------------------------------------------- objects */
+
+static void rotate_by(const float q[4], const float in[3], float out[3]) {   /* in + 2 q x (q x in + w in) */
+    float t[3], u[3];
+    cross3(t, q, in);
+    for (int i = 0; i < 3; i++) t[i] += q[3] * in[i];
+    cross3(u, q, t);
+    for (int i = 0; i < 3; i++) out[i] = in[i] + 2 * u[i];
+}
+
+/* From an object's origin to the centre of its box, which is where the physics holds it. */
+static void body_offset(const Object *o, float offset[3]) {
+    const Model *m = &v.models[o->model];
+    float centre[3] = { m->centre[0] * o->scale, m->centre[1] * o->scale, m->centre[2] * o->scale };
+    rotate_by(o->orientation, centre, offset);
+}
+
+/* Steps the thrown objects as crates. ponytail: gathered into one array each step, and they
+   meet balls but not crates; one list of boxes for both when that matters. */
+static void step_thrown_objects(void) {
+    Crate bodies[MAX_OBJECTS];
+    u32 count = 0;
+    for (u32 i = 0; i < v.object_count; i++)
+        if (v.objects[i].thrown) bodies[count++] = v.objects[i].body;
+    if (!count) return;
+    crates_step(bodies, count, v.balls, v.ball_count, &v.bvh, &POOL, PHYSICS_STEP);
+    count = 0;
+    for (u32 i = 0; i < v.object_count; i++)
+        if (v.objects[i].thrown) v.objects[i].body = bodies[count++];
+}
+
+static void append(void **array, u64 old_bytes, const void *more, u64 more_bytes) {
+    u8 *bigger = allocate_memory(old_bytes + more_bytes);
+    memcpy(bigger, *array, old_bytes);
+    memcpy(bigger + old_bytes, more, more_bytes);
+    *array = bigger;   /* ponytail: the old arrays stay mapped; this happens once a model */
+}
+
+u32 model_load(const char *path) {
+    if (v.uploaded) fail("model_load: models load in game_start, before the scene goes to the GPU");
+    if (v.model_count == MAX_MODELS) fail("model_load: 16 models at most");
+    Scene m = { 0 }, *s = &v.scene;
+    load_gltf(path, &m);
+    for (u32 i = 0; i < m.index_count; i++) m.indices[i] += s->vertex_count;
+    for (u32 i = 0; i < m.primitive_count; i++) m.primitives[i].first_index += s->index_count, m.primitives[i].material += s->material_count;
+    for (u32 i = 0; i < m.material_count; i++) {
+        Material *material = &m.materials[i];
+        if (material->base_color >= 0) material->base_color += (i32)s->image_count;
+        if (material->normal >= 0) material->normal += (i32)s->image_count;
+        if (material->metallic_roughness >= 0) material->metallic_roughness += (i32)s->image_count;
+    }
+    Model *model = &v.models[v.model_count];
+    model->first_primitive = s->primitive_count, model->primitive_count = m.primitive_count;
+    for (int i = 0; i < 3; i++) model->centre[i] = (m.bounds_min[i] + m.bounds_max[i]) * 0.5f, model->half[i] = (m.bounds_max[i] - m.bounds_min[i]) * 0.5f;
+    append((void **)&s->vertices, s->vertex_count * sizeof(SceneVertex), m.vertices, m.vertex_count * sizeof(SceneVertex));
+    append((void **)&s->indices, s->index_count * 4ull, m.indices, m.index_count * 4ull);
+    append((void **)&s->primitives, s->primitive_count * sizeof(Primitive), m.primitives, m.primitive_count * sizeof(Primitive));
+    append((void **)&s->materials, s->material_count * sizeof(Material), m.materials, m.material_count * sizeof(Material));
+    append((void **)&s->images, s->image_count * sizeof(Image), m.images, m.image_count * sizeof(Image));
+    s->vertex_count += m.vertex_count, s->index_count += m.index_count, s->primitive_count += m.primitive_count;
+    s->material_count += m.material_count, s->image_count += m.image_count;
+    return v.model_count++;
+}
+
+u32 object_add(u32 model, const float position[3], float scale) {
+    if (v.object_count == MAX_OBJECTS) fail("object_add: 64 objects at most");
+    if (model >= v.model_count) fail("object_add: no such model");
+    Object *o = &v.objects[v.object_count];
+    *o = (Object){ .model = model, .orientation = { 0, 0, 0, 1 }, .scale = scale };
+    for (int i = 0; i < 3; i++) o->position[i] = position[i];
+    object_matrix(o->previous, o->position, o->orientation, o->scale);
+    return v.object_count++;
+}
+
+void object_place(u32 object, const float position[3], const float orientation[4]) {
+    Object *o = &v.objects[object];
+    o->thrown = 0;
+    for (int i = 0; i < 3; i++) o->position[i] = position[i];
+    for (int i = 0; i < 4; i++) o->orientation[i] = orientation[i];
+}
+
+void object_where(u32 object, float position[3], float orientation[4]) {
+    const Object *o = &v.objects[object];
+    for (int i = 0; i < 3; i++) position[i] = o->position[i];
+    for (int i = 0; i < 4; i++) orientation[i] = o->orientation[i];
+}
+
+void object_throw(u32 object, const float velocity[3], const float spin[3]) {
+    Object *o = &v.objects[object];
+    const Model *m = &v.models[o->model];
+    float offset[3];
+    body_offset(o, offset);
+    o->body = (Crate){ .density = OBJECT_DENSITY };
+    for (int i = 0; i < 3; i++) {
+        o->body.position[i] = o->position[i] + offset[i];
+        o->body.velocity[i] = velocity[i], o->body.spin[i] = spin[i];
+        o->body.half[i] = m->half[i] * o->scale;
+    }
+    for (int i = 0; i < 4; i++) o->body.orientation[i] = o->orientation[i];
+    o->thrown = 1;
+}
+
 /* Water a body pushes aside, spread over a patch twice its width, and air where it plunges in. */
 static void stir(float wake[2], float before, float after, float width, float falling) {
     wake[0] -= (after - before) / (3.14159265f * width * width) * 3.0f;
@@ -744,6 +892,7 @@ static void body_row(float row[24], const float position[3], float size, const f
 static void simulate_bodies(float seconds) {
     for (u32 i = 0; i < v.ball_count; i++) remember_pose(v.previous_balls[i], v.balls[i].position, v.balls[i].orientation);
     for (u32 i = 0; i < v.crate_count; i++) remember_pose(v.previous_crates[i], v.crates[i].position, v.crates[i].orientation);
+    for (u32 i = 0; i < v.object_count; i++) object_matrix(v.objects[i].previous, v.objects[i].position, v.objects[i].orientation, v.objects[i].scale);
     if (seconds < v.physics_time || seconds - v.physics_time > 0.25f) v.physics_time = seconds;   /* the clock restarted, or a long stall */
     for (; v.physics_time + PHYSICS_STEP <= seconds; v.physics_time += PHYSICS_STEP) {
         float before[MAX_BALLS], falling[MAX_BALLS], crate_before[MAX_CRATES], crate_falling[MAX_CRATES];
@@ -751,10 +900,20 @@ static void simulate_bodies(float seconds) {
         for (u32 i = 0; i < v.crate_count; i++) crate_before[i] = crate_submerged_volume(&v.crates[i], &POOL), crate_falling[i] = v.crates[i].velocity[1];
         physics_step(v.balls, v.ball_count, &v.bvh, &POOL, PHYSICS_STEP);
         crates_step(v.crates, v.crate_count, v.balls, v.ball_count, &v.bvh, &POOL, PHYSICS_STEP);
+        step_thrown_objects();
         for (u32 i = 0; i < v.ball_count; i++)
             stir(v.wake[i], before[i], ball_submerged_volume(&v.balls[i], &POOL), 2 * v.balls[i].radius, falling[i]);
         for (u32 i = 0; i < v.crate_count; i++)
             stir(v.crate_wake[i], crate_before[i], crate_submerged_volume(&v.crates[i], &POOL), 2 * v.crates[i].half[0], crate_falling[i]);
+    }
+
+    for (u32 i = 0; i < v.object_count; i++) {   /* where the physics left the thrown ones */
+        Object *o = &v.objects[i];
+        if (!o->thrown) continue;
+        float offset[3];
+        for (int k = 0; k < 4; k++) o->orientation[k] = o->body.orientation[k];
+        body_offset(o, offset);
+        for (int k = 0; k < 3; k++) o->position[k] = o->body.position[k] - offset[k];
     }
 
     float data[MAX_BALLS + MAX_CRATES][24];   /* balls, then crates */
@@ -941,6 +1100,7 @@ static void render_frame(float seconds) {
     bind(3, GL_TEXTURE_2D, v.wave[v.wave_current]);
     draw_scene(0);
     draw_bodies(v.ball_program, v.crate_program, v.uniforms.view_projection);
+    draw_objects(v.object_program, v.uniforms.view_projection, 0);
     gl.Disable(GL_DEPTH_TEST);
     mark("g-buffer");
 
@@ -1257,6 +1417,11 @@ int viewer_main(const char *scene_path, int screenshot, int validate, int own, i
     double start = now_seconds();
     load_gltf(scene_path, &v.scene);
     add_pool(&v.scene);
+    v.scene_primitives = v.scene.primitive_count;
+    v.features = ALL_EFFECTS;
+    v.sun_elevation = 1.2f;
+    v.sun_azimuth = 1.2f;
+    game_start();   /* the game loads its models now, before the scene goes to the GPU */
     print("Loaded ");
     print_number(v.scene.index_count / 3);
     print(" triangles, ");
@@ -1279,9 +1444,6 @@ int viewer_main(const char *scene_path, int screenshot, int validate, int own, i
     v.random = 0x9E3779B9u;
     render_light_shadows();
     create_indirect_lighting();
-    v.features = SHADOWS | AMBIENT_OCCLUSION | INDIRECT | BLOOM | ANTI_ALIASING | FOG | REFLECTIONS | LENS;
-    v.sun_elevation = 1.2f;
-    v.sun_azimuth = 1.2f;
     update_sun();
     print_milliseconds("Ready after ", now_seconds() - start);
 
@@ -1352,7 +1514,6 @@ int viewer_main(const char *scene_path, int screenshot, int validate, int own, i
             v.shown_count++;
         }
         print(v.shown_count ? "Frames go straight from the GPU to the screen\n" : "Frames are copied through the CPU\n");
-        game_start();
         double last = now_seconds(), fps_timer = last;
         float smooth_dt = 1.0f / 60.0f;
         u32 frames = 0, shots = 0;

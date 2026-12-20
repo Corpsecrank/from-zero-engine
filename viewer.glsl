@@ -294,6 +294,27 @@ void main() {
 }
 #endif
 
+#ifdef OBJECT_VERTEX
+/* A game's object: a model placed by its own matrix. Last frame's gives its motion. */
+layout(location = 0) in vec3 position;
+layout(location = 1) in vec3 normal;
+layout(location = 2) in vec2 texcoord;
+layout(location = 0) uniform mat4 transform;        /* to clip space, the model's own matrix included */
+layout(location = 4) uniform mat4 model;
+layout(location = 5) uniform mat4 previous_model;
+out vec3 world_position;
+out vec3 world_normal;
+out vec2 uv;
+out vec4 previous_clip;
+void main() {
+    world_position = (model * vec4(position, 1.0)).xyz;
+    world_normal = mat3(model) * normal;   /* scaled evenly, so the fragment stage's normalize is enough */
+    uv = texcoord;
+    previous_clip = previous_view_projection * previous_model * vec4(position, 1.0);
+    gl_Position = transform * vec4(position, 1.0);
+}
+#endif
+
 #ifdef SPRAY_VERTEX
 /* The fountain's droplets. Each one's flight follows from the time alone: thrown up from the
    spout with its own speed and direction, falling under gravity until it meets the water,
@@ -498,7 +519,7 @@ void main() {   /* one triangle that covers the screen */
 }
 #endif
 
-#if defined(GBUFFER_FRAGMENT) || defined(SHADOW_FRAGMENT) || defined(LIGHT_SHADOW_FRAGMENT)
+#if defined(GBUFFER_FRAGMENT) || defined(OBJECT_FRAGMENT) || defined(SHADOW_FRAGMENT) || defined(LIGHT_SHADOW_FRAGMENT)
 layout(binding = 0) uniform sampler2D base_color_map;
 layout(location = 1) uniform vec4 base_color_factor;
 layout(location = 2) uniform vec3 material;   /* metallic, roughness, alpha cutoff (0: opaque, -1: water) */
@@ -522,7 +543,10 @@ void main() {
 }
 #endif
 
-#ifdef GBUFFER_FRAGMENT
+#if defined(GBUFFER_FRAGMENT) || defined(OBJECT_FRAGMENT)   /* the scene's surfaces, and objects': the same but moving */
+#ifdef OBJECT_FRAGMENT
+in vec4 previous_clip;
+#endif
 layout(binding = 1) uniform sampler2D normal_map;
 layout(binding = 2) uniform sampler2D metallic_roughness_map;
 layout(binding = 3) uniform sampler2D wave_state;   /* the pool's simulated surface: height, last height, foam */
@@ -643,7 +667,11 @@ void main() {
     if (foliage) base.rgb = mix(base.rgb, brightness * vec3(0.55, 1.35, 0.35) * 3.0, dull);
     out_albedo_metallic = vec4(base.rgb, metallic_roughness.x);
     out_normal_roughness = foliage ? vec4(n, -max(filtered, 0.55)) : vec4(n, max(filtered, 0.04));
+#ifdef OBJECT_FRAGMENT
+    out_motion = vec4(previous_clip.xy / previous_clip.w * 0.5 + 0.5, 0.0, 1.0);
+#else
     out_motion = vec4(0.0);   /* the scene stands still: the anti-aliasing reprojects it from depth */
+#endif
 }
 #endif
 
