@@ -10,9 +10,9 @@
 #include "game.h"
 
 extern const char viewer_glsl[];
-__asm__(".section .rodata\n.global viewer_glsl\n.hidden viewer_glsl\nviewer_glsl:\n.incbin \"viewer.glsl\"\n.byte 0\n.previous");
+__asm__(".section .rodata\n.global viewer_glsl\n.hidden viewer_glsl\nviewer_glsl:\n.incbin \"src/renderer/viewer.glsl\"\n.byte 0\n.previous");
 extern const u8 font_sdf[];   /* baked by font_bake.py from Noto Sans (OFL; Noto Sans License.txt) */
-__asm__(".section .rodata\n.global font_sdf\n.hidden font_sdf\n.balign 4\nfont_sdf:\n.incbin \"font.sdf\"\n.previous");
+__asm__(".section .rodata\n.global font_sdf\n.hidden font_sdf\n.balign 4\nfont_sdf:\n.incbin \"assets/font.sdf\"\n.previous");
 
 #define SHADOW_SIZE 4096
 #define SKY_SIZE 128
