@@ -1713,3 +1713,36 @@ void main() {
     out_motion = vec4(previous_clip.xy / previous_clip.w * 0.5 + 0.5, 0.0, 1.0);
 }
 #endif
+
+#ifdef TEXT_VERTEX
+/* The game's text: each glyph a quad from the list text_draw filled, in window pixels from the top-left. */
+struct Glyph { vec4 rect; vec4 atlas; vec4 color; };   /* rect and atlas: x, y, width, height, in pixels and texels */
+layout(std430, binding = 6) readonly buffer Glyphs { Glyph glyphs[]; };
+layout(location = 0) uniform vec4 screen;   /* width, height, 1 / width, 1 / height */
+out vec2 atlas_at;
+flat out vec4 glyph_color;
+void main() {
+    const vec2 CORNERS[6] = vec2[6](vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(1.0, 1.0), vec2(0.0, 0.0), vec2(1.0, 1.0), vec2(0.0, 1.0));
+    Glyph g = glyphs[gl_VertexID / 6];
+    vec2 corner = CORNERS[gl_VertexID % 6], pixel = g.rect.xy + corner * g.rect.zw;
+    atlas_at = g.atlas.xy + corner * g.atlas.zw;
+    glyph_color = g.color;
+    gl_Position = vec4(pixel * screen.zw * 2.0 - 1.0, 0.0, 1.0);   /* row 0 is the top: the output comes out top row first */
+}
+#endif
+
+#ifdef TEXT_FRAGMENT
+/* The atlas holds each texel's distance to the glyph's edge, 0.5 on it (Green 2007), so the edge
+   stays sharp at any size: it is cut where the distance crosses 0.5, softened over one pixel. A
+   dark halo a little outside keeps text readable over bright and dark scenes alike. */
+layout(binding = 0) uniform sampler2D atlas;
+in vec2 atlas_at;
+flat in vec4 glyph_color;
+layout(location = 0) out vec4 out_color;
+void main() {
+    float distance = texture(atlas, atlas_at / vec2(textureSize(atlas, 0))).r;
+    float pixel = 0.7 * length(vec2(dFdx(distance), dFdy(distance)));
+    float fill = smoothstep(0.5 - pixel, 0.5 + pixel, distance), halo = smoothstep(0.3 - pixel, 0.4 + pixel, distance);
+    out_color = vec4(glyph_color.rgb * fill, max(fill, 0.6 * halo)) * glyph_color.a;   /* premultiplied */
+}
+#endif

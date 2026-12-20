@@ -828,11 +828,11 @@ static void copy_image(u32 source, u32 source_target, i32 source_level, i32 sx, 
     vk.CmdCopyImage(s.commands, from->image, GENERAL, to->image, GENERAL, 1, &copy);
 }
 static void tex_sub_image_2d(u32 target, i32 level, i32 x, i32 y, i32 width, i32 height, u32 format, u32 type, const void *pixels) {
-    (void)target, (void)format, (void)type;   /* always RGBA bytes */
+    (void)target, (void)type;   /* bytes: four a texel, or one for GL_RED */
     outside_pass();
     const Texture *t = &s.textures[s.last_texture];
     BufferImageCopy copy = { 0, 0, 0, ASPECT_COLOR, (u32)level, 0, 1, x, y, 0, (u32)width, (u32)height, 1 };
-    vk.CmdCopyBufferToImage(s.commands, staged(pixels, (u64)width * (u64)height * 4), t->image, GENERAL, 1, &copy);
+    vk.CmdCopyBufferToImage(s.commands, staged(pixels, (u64)width * (u64)height * (format == GL_RED ? 1 : 4)), t->image, GENERAL, 1, &copy);
 }
 static void texture_parameter(u32 name, float value) {
     Texture *t = &s.textures[s.last_texture];

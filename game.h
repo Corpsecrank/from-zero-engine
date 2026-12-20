@@ -45,6 +45,12 @@ u32 sound_play(u32 sound, const float *position, float volume, int loop);   /* p
 void sound_move(u32 voice, const float position[3]);               /* a voice that has finished is left alone */
 void sound_stop(u32 voice);
 
+/* text over the frame, in window pixels from its top-left corner; drawn this frame only, so a
+   game draws what it wants seen every update. size: pixels an em. '\n' starts a new line. */
+void text_draw(const char *text, float x, float y, float size, const float color[4]);   /* color: red, green, blue, opacity */
+float text_width(const char *text, float size);   /* of its longest line */
+void screen_size(float *width, float *height);     /* the window, in pixels */
+
 /* the renderer's effects, each one bit */
 enum { SHADOWS = 1, AMBIENT_OCCLUSION = 2, INDIRECT = 4, BLOOM = 8, ANTI_ALIASING = 16, FOG = 32, REFLECTIONS = 64, LENS = 128,
        ALL_EFFECTS = 255 };

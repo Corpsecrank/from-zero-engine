@@ -10,8 +10,8 @@
 #define TUNE_SECONDS 8
 
 static u32 avocado_model, avocados[AVOCADOS], avocado_count, next_avocado, bottle, boom_box;
-static u32 whoosh, tune_voice;
-static float bottle_turn;
+static u32 whoosh, tune_voice, help_hidden;
+static float bottle_turn, smooth_fps = 60;
 
 static float random_signed(void) {   /* xorshift, -1..1 */
     static u32 state = 0x2545F491u;
@@ -79,9 +79,26 @@ void game_start(void) {
     tune_voice = sound_play(make_tune(), 0, 0.8f, 1);   /* placed at the boom box each update */
     static const float ARCH[3] = { -11.0f, 1.7f, -0.3f };   /* through the arch, into the sun shaft */
     camera_place(ARCH, 1.5708f, 0.08f);
-    print("WASD move, Q/E down/up, Shift faster, drag to look, arrow keys move the sun,\n"
-          "1-8 switch shadows, ambient occlusion, indirect light, bloom, anti-aliasing, fog, reflections, depth of field and motion blur.\n"
-          "F throws a ball, G a crate, H an avocado, F12 screenshot, Esc quit.\n");
+}
+
+/* Text in the corners: the frame rate, the avocados thrown, and the controls until F1 hides them. */
+static void draw_hud(float dt) {
+    static const float WHITE[4] = { 1, 1, 1, 1 }, SOFT[4] = { 0.85f, 0.88f, 0.92f, 0.9f };
+    smooth_fps += (1.0f / (dt > 0.001f ? dt : 0.001f) - smooth_fps) * 0.05f;
+    float width, height;
+    screen_size(&width, &height);
+    char fps[32], avocados[32];
+    *append_text(append_number(fps, (u64)(smooth_fps + 0.5f)), " fps") = 0;
+    *append_number(append_text(avocados, "avocados  "), avocado_count) = 0;
+    text_draw("Scratch Engine", 32, 24, 40, WHITE);
+    text_draw(fps, 34, 72, 24, SOFT);
+    text_draw(avocados, width - 34 - text_width(avocados, 28), 28, 28, WHITE);   /* right-aligned */
+    if (key_pressed(KEY_F1)) help_hidden = !help_hidden;
+    text_draw(help_hidden ? "F1  controls" :
+              "WASD  move      Q / E  down / up      Shift  faster      drag  look\n"
+              "arrow keys  move the sun      1 - 8  switch effects\n"
+              "F  ball      G  crate      H  avocado      F12  screenshot      F1  hide      Esc  quit",
+              34, height - (help_hidden ? 56.0f : 120.0f), 22, SOFT);
 }
 
 static void fly(float dt) {
@@ -149,6 +166,7 @@ void game_update(float dt) {
     throw_things();
     switch_effects();
     turn_bottle(dt);
+    draw_hud(dt);
     float position[3], orientation[4];
     object_where(boom_box, position, orientation);
     sound_move(tune_voice, position);

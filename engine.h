@@ -52,7 +52,7 @@ typedef struct {
 
 /* Key codes follow Linux evdev numbering; other platforms translate to them. */
 enum { KEY_ESC = 1, KEY_1 = 2 /* to KEY_9 = 10 */, KEY_Q = 16, KEY_W = 17, KEY_E = 18, KEY_A = 30, KEY_S = 31, KEY_D = 32, KEY_F = 33, KEY_G = 34, KEY_H = 35, KEY_SHIFT = 42,
-       KEY_SPACE = 57, KEY_F12 = 88, KEY_UP = 103, KEY_LEFT = 105, KEY_RIGHT = 106, KEY_DOWN = 108 };
+       KEY_SPACE = 57, KEY_F1 = 59, KEY_F12 = 88, KEY_UP = 103, KEY_LEFT = 105, KEY_RIGHT = 106, KEY_DOWN = 108 };
 
 typedef struct {
     u8 down[256];
