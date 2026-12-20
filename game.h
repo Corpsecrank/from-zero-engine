@@ -1,0 +1,36 @@
+/* What a game sees of the engine. The game supplies game_start and game_update; the engine
+   loads the scene, opens the window, calls game_start once and then game_update before every
+   frame it draws. Everything else here the game calls. demo.c is the example. */
+#ifndef GAME_H
+#define GAME_H
+
+#include "engine.h"
+
+void game_start(void);
+void game_update(float dt);   /* dt: seconds since the last update, smoothed so one late frame does not jolt */
+
+/* input; keys are the KEY_ codes in engine.h */
+int key_held(u32 key);
+int key_pressed(u32 key);                 /* went down since the last update */
+void mouse_moved(float *x, float *y);     /* pointer movement while dragging since the last update, in pixels */
+
+/* the camera: yaw turns about the vertical, 0 looking down -z; pitch tilts up, within ±1.5 */
+void camera_place(const float position[3], float yaw, float pitch);
+void camera_where(float position[3], float *yaw, float *pitch);
+void camera_axes(float forward[3], float right[3], float up[3]);
+
+/* the sun, in radians: elevation above the horizon (kept within 0.02..1.5), azimuth around it */
+void sun_place(float elevation, float azimuth);
+void sun_where(float *elevation, float *azimuth);
+
+/* bodies the physics moves; the oldest is reused once there are 32 balls or 16 crates */
+void ball_throw(const float from[3], const float velocity[3]);
+void crate_throw(const float from[3], const float velocity[3], const float spin[3]);
+
+/* the renderer's effects, each one bit */
+enum { SHADOWS = 1, AMBIENT_OCCLUSION = 2, INDIRECT = 4, BLOOM = 8, ANTI_ALIASING = 16, FOG = 32, REFLECTIONS = 64, LENS = 128,
+       ALL_EFFECTS = 255 };
+u32 effects(void);
+void effects_set(u32 effects);
+
+#endif

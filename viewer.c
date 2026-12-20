@@ -7,6 +7,7 @@
 #include "scene.h"
 #include "shader.h"
 #include "gl.h"
+#include "game.h"
 
 extern const char viewer_glsl[];
 __asm__(".section .rodata\n.global viewer_glsl\n.hidden viewer_glsl\nviewer_glsl:\n.incbin \"viewer.glsl\"\n.byte 0\n.previous");
@@ -35,8 +36,6 @@ __asm__(".section .rodata\n.global viewer_glsl\n.hidden viewer_glsl\nviewer_glsl
 #define WAVE_WIDTH 512          /* the pool's wave grid; matches WAVE_CELLS in viewer.glsl */
 #define WAVE_HEIGHT 163
 #define WAVE_STEP (1.0f / 240.0f)
-
-enum { SHADOWS = 1, AMBIENT_OCCLUSION = 2, INDIRECT = 4, BLOOM = 8, ANTI_ALIASING = 16, FOG = 32, REFLECTIONS = 64, LENS = 128 };
 
 typedef struct {   /* matches FrameUniforms in viewer.glsl (std140) */
     float view_projection[16], inverse_view_projection[16], previous_view_projection[16], shadow_matrix[16];
@@ -92,6 +91,7 @@ static struct {
     float jitter[2];   /* this frame's sample offset, in pixels */
     float camera[3], yaw, pitch, sun_elevation, sun_azimuth, unjittered[16], exposure_adaptation;
     int sun_changed, history_valid, probes_fresh;
+    u8 was_down[256];   /* keys at the last game update */
 } v;
 
 /* ---------------------------------------------------------------- matrices */
@@ -160,7 +160,7 @@ static float halton(u32 index, u32 base) {   /* low-discrepancy sequence for the
     return result;
 }
 
-static void camera_axes(float forward[3], float right[3], float up[3]) {
+void camera_axes(float forward[3], float right[3], float up[3]) {
     float cp = cosine(v.pitch), sp = sine(v.pitch), cy = cosine(v.yaw), sy = sine(v.yaw);
     forward[0] = sy * cp, forward[1] = sp, forward[2] = -cy * cp;
     right[0] = cy, right[1] = 0, right[2] = sy;
@@ -706,7 +706,7 @@ static void remember_pose(float pose[7], const float position[3], const float or
     for (int i = 0; i < 4; i++) pose[3 + i] = orientation[i];
 }
 
-static void throw_ball(const float from[3], const float velocity[3]) {
+void ball_throw(const float from[3], const float velocity[3]) {
     Ball *b = &v.balls[v.next_ball];
     *b = (Ball){ .radius = 0.11f, .density = 650.0f, .orientation = { 0, 0, 0, 1 } };   /* wood: it floats, two thirds under */
     for (int i = 0; i < 3; i++) b->position[i] = from[i], b->velocity[i] = velocity[i];
@@ -716,7 +716,7 @@ static void throw_ball(const float from[3], const float velocity[3]) {
     if (v.ball_count < MAX_BALLS) v.ball_count++;
 }
 
-static void throw_crate(const float from[3], const float velocity[3], const float spin[3]) {
+void crate_throw(const float from[3], const float velocity[3], const float spin[3]) {
     Crate *c = &v.crates[v.next_crate];
     *c = (Crate){ .half = { 0.2f, 0.2f, 0.2f }, .density = 450.0f, .orientation = { 0, 0, 0, 1 } };   /* pine: floats nearly half out */
     for (int i = 0; i < 3; i++) c->position[i] = from[i], c->velocity[i] = velocity[i], c->spin[i] = spin[i];
@@ -771,19 +771,6 @@ static void simulate_bodies(float seconds) {
     gl.BufferSubData(GL_SHADER_STORAGE_BUFFER, 0, (i64)((v.ball_count + v.crate_count) * sizeof data[0]), data);
     for (u32 i = 0; i < v.ball_count; i++) v.wake[i][0] = v.wake[i][1] = 0;   /* handed to the waves this frame */
     for (u32 i = 0; i < v.crate_count; i++) v.crate_wake[i][0] = v.crate_wake[i][1] = 0;
-}
-
-static void throw_from_camera(void) {   /* F throws a ball where the camera looks, G a crate */
-    static u8 was_down[2];
-    float forward[3], right[3], up[3], from[3], velocity[3];
-    camera_axes(forward, right, up);
-    for (int i = 0; i < 3; i++) from[i] = v.camera[i] + forward[i] * 0.5f, velocity[i] = forward[i] * 6.0f + up[i] * 1.0f;
-    if (input.down[KEY_F] && !was_down[0]) throw_ball(from, velocity);
-    if (input.down[KEY_G] && !was_down[1]) {
-        float tumble[3] = { right[0] * 4.0f, right[1] * 4.0f + 1.5f, right[2] * 4.0f };   /* end over end, as thrown */
-        throw_crate(from, velocity, tumble);
-    }
-    was_down[0] = input.down[KEY_F], was_down[1] = input.down[KEY_G];
 }
 
 static void update_probes(void) {
@@ -1110,45 +1097,40 @@ static void place_camera(const Viewpoint *at) {
     v.history_valid = 0;
 }
 
-static void move_camera(float dt) {
-    float forward[3], right[3], up[3];
-    camera_axes(forward, right, up);
-    float speed = (input.down[KEY_SHIFT] ? 8.0f : 2.5f) * dt;
-    float along = (float)(input.down[KEY_W] - input.down[KEY_S]), side = (float)(input.down[KEY_D] - input.down[KEY_A]);
-    float rise = (float)(input.down[KEY_E] - input.down[KEY_Q]);
-    for (int i = 0; i < 3; i++) v.camera[i] += (forward[i] * along + right[i] * side) * speed;
-    v.camera[1] += rise * speed;
-    v.yaw += input.look_x * 0.004f;
-    v.pitch -= input.look_y * 0.004f;
-    input.look_x = input.look_y = 0;
-    if (v.pitch > 1.5f) v.pitch = 1.5f;
-    if (v.pitch < -1.5f) v.pitch = -1.5f;
+/* ---------------------------------------------------------------- game.h */
 
-    float sun_turn = (float)(input.down[KEY_RIGHT] - input.down[KEY_LEFT]), sun_rise = (float)(input.down[KEY_UP] - input.down[KEY_DOWN]);
-    if (sun_turn != 0 || sun_rise != 0) {
-        v.sun_azimuth += sun_turn * dt * 0.5f;
-        v.sun_elevation += sun_rise * dt * 0.3f;
-        if (v.sun_elevation > 1.5f) v.sun_elevation = 1.5f;
-        if (v.sun_elevation < 0.02f) v.sun_elevation = 0.02f;
-        update_sun();
-    }
+int key_held(u32 key) { return key < 256 && input.down[key]; }
+int key_pressed(u32 key) { return key < 256 && input.down[key] && !v.was_down[key]; }
+
+void mouse_moved(float *x, float *y) {
+    *x = input.look_x, *y = input.look_y;
+    input.look_x = input.look_y = 0;
 }
 
-static void toggle_features(void) {   /* number keys switch each effect, to see what it adds */
-    static u8 was_down[9];
-    static const u32 FEATURE_FOR_KEY[9] = { 0, SHADOWS, AMBIENT_OCCLUSION, INDIRECT, BLOOM, ANTI_ALIASING, FOG, REFLECTIONS, LENS };
-    static const char *const NAMES[9] = { "", "shadows", "ambient occlusion", "indirect light", "bloom", "anti-aliasing", "fog", "reflections",
-                                          "depth of field and motion blur" };
-    for (u32 key = 1; key <= 8; key++) {
-        u8 down = input.down[key + 1];   /* evdev: the 1 key is code 2 */
-        if (down && !was_down[key]) {
-            v.features ^= FEATURE_FOR_KEY[key];
-            v.history_valid = 0;
-            print(NAMES[key]);
-            print(v.features & FEATURE_FOR_KEY[key] ? " on\n" : " off\n");
-        }
-        was_down[key] = down;
-    }
+void camera_place(const float position[3], float yaw, float pitch) {
+    for (int i = 0; i < 3; i++) v.camera[i] = position[i];
+    v.yaw = yaw;
+    v.pitch = pitch > 1.5f ? 1.5f : pitch < -1.5f ? -1.5f : pitch;
+}
+
+void camera_where(float position[3], float *yaw, float *pitch) {
+    for (int i = 0; i < 3; i++) position[i] = v.camera[i];
+    *yaw = v.yaw, *pitch = v.pitch;
+}
+
+void sun_place(float elevation, float azimuth) {
+    v.sun_elevation = elevation > 1.5f ? 1.5f : elevation < 0.02f ? 0.02f : elevation;
+    v.sun_azimuth = azimuth;
+    update_sun();
+}
+
+void sun_where(float *elevation, float *azimuth) { *elevation = v.sun_elevation, *azimuth = v.sun_azimuth; }
+
+u32 effects(void) { return v.features; }
+
+void effects_set(u32 features) {
+    v.features = features & ALL_EFFECTS;
+    v.history_valid = 0;   /* the last frame was drawn another way */
 }
 
 static void save_view(const char *path) {
@@ -1309,13 +1291,13 @@ int viewer_main(const char *scene_path, int screenshot, int validate, int own, i
                                            { 0.8f, 1.5f, 1.6f }, { 1.4f, 2.2f, -1.9f }, { -0.1f, 2.8f, 0.0f } };
         for (int i = 0; i < 6; i++) {
             float still[3] = { 0.3f * (float)(i % 3) - 0.3f, 0, 0.2f };
-            throw_ball(DROPS[i], still);
+            ball_throw(DROPS[i], still);
         }
         /* two crates side by side past the pool's end, clear of the plant pots, with a third dropped on them, and one into the water */
         static const float CRATES[4][3] = { { 2.3f, 0.4f, -0.5f }, { 2.3f, 0.4f, -0.05f }, { 2.35f, 1.6f, -0.28f }, { -1.2f, 1.8f, -0.3f } };
         for (int i = 0; i < 4; i++) {
             float none[3] = { 0, 0, 0 }, tip[3] = { 0, 0, i == 3 ? 2.0f : 0 };
-            throw_crate(CRATES[i], none, tip);
+            crate_throw(CRATES[i], none, tip);
         }
         for (u32 i = 0; i < sizeof VIEWPOINTS / sizeof VIEWPOINTS[0]; i++) {
             place_camera(&VIEWPOINTS[i]);
@@ -1370,9 +1352,7 @@ int viewer_main(const char *scene_path, int screenshot, int validate, int own, i
             v.shown_count++;
         }
         print(v.shown_count ? "Frames go straight from the GPU to the screen\n" : "Frames are copied through the CPU\n");
-        print("WASD move, Q/E down/up, Shift faster, drag to look, arrow keys move the sun,\n"
-              "1-8 switch shadows, ambient occlusion, indirect light, bloom, anti-aliasing, fog, reflections, depth of field and motion blur. F throws a ball, G a crate, F12 screenshot, Esc quit.\n");
-        place_camera(&VIEWPOINTS[0]);
+        game_start();
         double last = now_seconds(), fps_timer = last;
         float smooth_dt = 1.0f / 60.0f;
         u32 frames = 0, shots = 0;
@@ -1383,9 +1363,8 @@ int viewer_main(const char *scene_path, int screenshot, int validate, int own, i
             last = now;
             /* moving by a smoothed frame time keeps motion even when one frame is late */
             smooth_dt += ((dt > 0.1f ? 0.1f : dt) - smooth_dt) * 0.1f;
-            move_camera(smooth_dt);
-            throw_from_camera();
-            toggle_features();
+            game_update(smooth_dt);
+            memcpy(v.was_down, input.down, sizeof v.was_down);
             v.exposure_adaptation = 1.0f - 1.0f / (1.0f + 3.0f * dt);   /* settles in about a second */
             int slot = v.shown_count ? window_free_buffer() : -1;
             if (slot >= 0) v.output_target = v.shown_target[slot];
