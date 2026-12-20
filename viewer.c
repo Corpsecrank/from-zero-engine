@@ -1662,7 +1662,7 @@ int viewer_main(const char *scene_path, int screenshot, int validate, int own, i
             save_view(DUSK[i].path);
         }
     } else {
-        window_open("Scratch Engine - Scene Viewer", v.width, v.height);
+        window_open("FZEngine - Scene Viewer", v.width, v.height);
         window_fullscreen();
         for (u32 i = 0; i < 3; i++) {
             GpuBuffer buffer;

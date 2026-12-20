@@ -1,8 +1,9 @@
-scratch-engine
-scratch-engine-gpu
+fzengine
+fzengine-gpu
 *.exe
 build/
 *.png
 materials/
 graphify-out/cache/
 graphify-out/.graphify_*
+!Avocado Icon.png

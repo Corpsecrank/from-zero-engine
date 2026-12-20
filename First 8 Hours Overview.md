@@ -1,4 +1,6 @@
-# Scratch Engine: the First 8 Hours
+# FZEngine: the First 8 Hours
+
+FZEngine (From Zero Engine) was called Scratch Engine during the window, so the commit history uses that name.
 
 An overview of what was built in the 8-hour challenge window, 2026-12-19 and 2026-12-20, what works, what doesn't yet, and what comes next.
 

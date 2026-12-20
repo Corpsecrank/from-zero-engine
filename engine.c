@@ -1,4 +1,4 @@
-/* Scratch Engine
+/* FZEngine
    A real-time 3D game renderer written from nothing: no C library, no graphics
    library, no window library. This file is the portable core. The platform
    layer (linux.c, windows.c, macos.c) supplies output, files, time and a window
@@ -93,7 +93,7 @@ void print_number(u64 value) {
 }
 
 void __attribute__((noreturn)) fail(const char *reason) {
-    write_output(1, "scratch-engine: ", 16);
+    write_output(1, "fzengine: ", 10);
     write_output(1, reason, text_length(reason));
     write_output(1, "\n", 1);
     exit_program(1);
@@ -825,9 +825,9 @@ static int compare_backends(void) {
 static int play(const Backend *backend, int validate) {
     if (!backend->start(validate)) fail("this backend could not start");
     char title[64];
-    append_text(append_text(title, "Scratch Engine - "), backend->name);
+    append_text(append_text(title, "FZEngine - "), backend->name);
     window_open(title, RENDER_W * 2, RENDER_H * 2);
-    print("Scratch Engine running on ");
+    print("FZEngine running on ");
     print(backend->name);
     print(". WASD move, Shift run, Space jump, drag mouse to look, F12 screenshot, Esc quit.\n");
 
@@ -894,7 +894,7 @@ int engine_main(int argument_count, char **arguments) {
             }
             i++;
         } else {
-            fail("usage: scratch-engine [--backend name | --scene file.gltf [--own-shaders | --backend vulkan] | --check-shaders] [--validate] [--screenshot | --compare]");
+            fail("usage: fzengine [--backend name | --scene file.gltf [--own-shaders | --backend vulkan] | --check-shaders] [--validate] [--screenshot | --compare]");
         }
     }
 #ifdef GPU_BACKENDS

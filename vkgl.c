@@ -904,7 +904,7 @@ int vkgl_export_texture(u32 texture, GpuBuffer *buffer) {
 /* ---------------------------------------------------------------- start and stop */
 
 static void choose_device(int validate) {
-    ApplicationInfo application = { 0, 0, "Scratch Engine", 1, "Scratch Engine", 1, 1u << 22 | 1u << 12 /* 1.1 */ };
+    ApplicationInfo application = { 0, 0, "FZEngine", 1, "FZEngine", 1, 1u << 22 | 1u << 12 /* 1.1 */ };
     DebugMessengerCreateInfo messenger = { 1000128004, 0, 0, 0x100 | 0x1000 /* warnings, errors */, 1 | 2 | 4, report_message, 0 };
     const char *layer = "VK_LAYER_KHRONOS_validation", *extension = "VK_EXT_debug_utils";
     InstanceCreateInfo info = { 1, validate ? &messenger : 0, 0, &application, (u32)validate, &layer, (u32)validate, &extension };

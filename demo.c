@@ -75,7 +75,7 @@ static void place_props(void) {
 
 void game_start(void) {
     place_props();
-    avocado_icon = image_load("Avocado/Avocado Icon.png");
+    avocado_icon = image_load("../Avocado Icon.png");   /* the repository's own; materials/ holds downloads only */
     whoosh = make_whoosh();
     tune_voice = sound_play(make_tune(), 0, 0.8f, 1);   /* placed at the boom box each update */
     static const float ARCH[3] = { -11.0f, 1.7f, -0.3f };   /* through the arch, into the sun shaft */
@@ -116,7 +116,7 @@ static void draw_hud(float dt) {
     char fps[32], count[16];
     *append_text(append_number(fps, (u64)(smooth_fps + 0.5f)), " fps") = 0;
     *append_number(count, avocado_count) = 0;
-    text_draw("Scratch Engine", 32, 24, 40, WHITE);
+    text_draw("FZEngine", 32, 24, 40, WHITE);
     text_draw(fps, 34, 72, 24, SOFT);
     float count_width = text_width(count, 30), panel_width = 64 + 12 + count_width + 28;   /* icon, gap, count, margins */
     rect_draw(width - 32 - panel_width, 24, panel_width, 72, 16, PANEL);   /* top-right: the avocados thrown */

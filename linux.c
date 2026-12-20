@@ -338,7 +338,7 @@ static void connect_to_compositor(void) {
 
 static void create_buffers(void) {
     i64 frame_bytes = (i64)window_width * window_height * 4, pool_bytes = frame_bytes * 2;
-    int fd = (int)SYSCALL(SYS_MEMFD_CREATE, "scratch-engine", 1 /* MFD_CLOEXEC */, 0);
+    int fd = (int)SYSCALL(SYS_MEMFD_CREATE, "fzengine", 1 /* MFD_CLOEXEC */, 0);
     if (fd < 0 || SYSCALL(SYS_FTRUNCATE, fd, pool_bytes, 0) < 0) fail("cannot create shared memory");
     u8 *memory = (u8 *)system_call(SYS_MMAP, 0, pool_bytes, 3 /* read|write */, 1 /* MAP_SHARED */, fd, 0);
     if ((u64)memory > (u64)-4096) fail("cannot map shared memory");
@@ -394,7 +394,7 @@ void window_open(const char *title, u32 width, u32 height) {
     put_string(title);
     send_request();
     begin_request(wl.toplevel, 3);
-    put_string("scratch-engine");
+    put_string("fzengine");
     send_request();
     for (u32 opcode = 7; opcode <= 8; opcode++) {   /* max and min size: a fixed window */
         begin_request(wl.toplevel, opcode);
@@ -623,7 +623,7 @@ int sound_device_open(u32 rate) {
     tag_u32(PULSE_VERSION), tag_bytes(cookie, 256);
     if (!pulse_command()) return 0;
     pulse_begin(PULSE_SET_CLIENT_NAME);
-    tag_proplist("application.name", "Scratch Engine");
+    tag_proplist("application.name", "FZEngine");
     if (!pulse_command()) return 0;
 
     u32 frame_bytes = 8, latency_bytes = rate / 1000 * 80 * frame_bytes;   /* 80 ms: frames at 60 a second keep it fed */
@@ -637,7 +637,7 @@ int sound_device_open(u32 rate) {
     for (int i = 0; i < 2; i++) put_be32(pulse.out + pulse.out_size, 0x10000 /* full volume */), pulse.out_size += 4;
     for (int i = 0; i < 7; i++) tag_bool(0);   /* no remap, remix, fixed format, rate or channels, no move, variable rate */
     tag_bool(0), tag_bool(1);                 /* not muted; adjust latency */
-    tag_proplist("media.name", "Scratch Engine");
+    tag_proplist("media.name", "FZEngine");
     tag_bool(0), tag_bool(0);                 /* volume set, early requests */
     tag_bool(0), tag_bool(0), tag_bool(0);    /* muted set, don't inhibit suspend, fail on suspend */
     tag_bool(0), tag_bool(0);                 /* relative volume, passthrough */
