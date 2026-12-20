@@ -29,9 +29,13 @@ typedef struct { Subresource source; i32 source_corners[2][3]; Subresource desti
 typedef struct { u32 aspect, color_attachment; ClearValue value; } ClearAttachment;
 typedef struct { Rect rect; u32 base_layer, layer_count; } ClearRect;
 typedef struct { u64 source, destination, size; } BufferCopy;
+typedef struct { u32 type; const void *next; u32 flags, query_type, count, statistics; } QueryPoolCreateInfo;
+typedef struct { u32 type; const void *next; u32 handle_types; } ExternalMemoryInfo;   /* for the image, and for its memory */
+typedef struct { u32 type; const void *next; Object image, buffer; } DedicatedAllocateInfo;
+typedef struct { u32 type; const void *next; Object memory; u32 handle_type; } MemoryGetFdInfo;
+typedef struct { u64 offset, size, row_pitch, array_pitch, depth_pitch; } SubresourceLayout;
 
 #define VKGL_FUNCTIONS(X) \
-    X(i32, CreateDebugUtilsMessengerEXT, (Handle, const DebugMessengerCreateInfo *, const void *, Object *)) \
     X(i32, EnumeratePhysicalDevices, (Handle, u32 *, Handle *)) \
     X(void, GetPhysicalDeviceProperties, (Handle, void *)) \
     X(void, GetPhysicalDeviceQueueFamilyProperties, (Handle, u32 *, QueueFamilyProperties *)) \
@@ -41,6 +45,8 @@ typedef struct { u64 source, destination, size; } BufferCopy;
     X(i32, DeviceWaitIdle, (Handle)) \
     X(i32, CreateImage, (Handle, const ImageCreateInfo *, const void *, Object *)) \
     X(void, GetImageMemoryRequirements, (Handle, Object, MemoryRequirements *)) \
+    X(void, GetImageSubresourceLayout, (Handle, Object, const u32 *, SubresourceLayout *)) \
+    X(i32, GetMemoryFdKHR, (Handle, const MemoryGetFdInfo *, int *)) \
     X(i32, BindImageMemory, (Handle, Object, Object, u64)) \
     X(i32, CreateImageView, (Handle, const ImageViewCreateInfo *, const void *, Object *)) \
     X(i32, CreateBuffer, (Handle, const BufferCreateInfo *, const void *, Object *)) \
@@ -62,6 +68,10 @@ typedef struct { u64 source, destination, size; } BufferCopy;
     X(i32, CreateGraphicsPipelines, (Handle, Object, u32, const GraphicsPipelineCreateInfo *, const void *, Object *)) \
     X(i32, CreateComputePipelines, (Handle, Object, u32, const ComputePipelineCreateInfo *, const void *, Object *)) \
     X(i32, CreateSampler, (Handle, const SamplerCreateInfo *, const void *, Object *)) \
+    X(i32, CreateQueryPool, (Handle, const QueryPoolCreateInfo *, const void *, Object *)) \
+    X(i32, GetQueryPoolResults, (Handle, Object, u32, u32, u64, void *, u64, u32)) \
+    X(void, CmdResetQueryPool, (Handle, Object, u32, u32)) \
+    X(void, CmdWriteTimestamp, (Handle, u32, Object, u32)) \
     X(i32, CreateCommandPool, (Handle, const CommandPoolCreateInfo *, const void *, Object *)) \
     X(i32, AllocateCommandBuffers, (Handle, const CommandBufferAllocateInfo *, Handle *)) \
     X(i32, CreateFence, (Handle, const FenceCreateInfo *, const void *, Object *)) \
@@ -144,9 +154,10 @@ typedef struct {   /* what a graphics pipeline is made from, besides the program
 
 static struct {
     Handle instance, physical, device, queue, commands;
-    Object messenger, command_pool, fence, descriptor_pool;
+    Object messenger, command_pool, fence, descriptor_pool, queries;
     MemoryProperties memory;
-    u32 family;
+    u32 family, queries_need_reset;
+    float timestamp_period;   /* nanoseconds per tick */
 
     Texture textures[MAX_TEXTURES];
     Buffer buffers[MAX_BUFFERS];
@@ -190,8 +201,13 @@ static void check(i32 result, const char *what) {
 
 static u32 report_message(u32 severity, u32 types, const DebugCallbackData *data, void *user) {
     (void)severity, (void)types, (void)user;
+    /* The ball and crate shadow programs share a vertex stage that passes on a ball number the
+       shadow fragment stage never reads. The layer itself calls this "not invalid"; OpenGL drops
+       such an output silently, so it is not counted here either. */
+    if (data->id_name && text_equal(data->id_name, "WARNING-Shader-OutputNotConsumed")) return 0;
     gl_debug_messages++;
     print("[vulkan validation] ");
+    if (data->id_name) print(data->id_name), print(": ");
     print(data->message);
     print("\n");
     return 0;
@@ -305,19 +321,39 @@ static u32 vk_format(u32 format) {
     fail("vkgl: texture format not supported");
 }
 
-static void create_texture(u32 target, u32 levels, u32 format, u32 width, u32 height, u32 layers) {
-    Texture *t = &s.textures[s.last_texture];
+/* A texture's image. An exported one is laid out in plain rows, in memory the desktop can be handed. */
+static void create_texture(Texture *t, u32 target, u32 levels, u32 format, u32 width, u32 height, u32 layers, GpuBuffer *exported) {
     int depth = format == GL_DEPTH_COMPONENT32F, storable = format == GL_RGBA16F || format == GL_RGBA32F || format == GL_RG16F;
     t->target = target, t->format = vk_format(format), t->aspect = depth ? ASPECT_DEPTH : ASPECT_COLOR;
     t->width = width, t->height = height, t->levels = levels, t->layers = layers;
     u32 usage = 1 | 2 | 4 /* transfer source and destination, sampled */ | (depth ? 0x20 : 0x10) | (storable ? 8 : 0);
     u32 flags = (target == GL_TEXTURE_2D ? 0 : 0x10 /* cube compatible */) | (format == GL_SRGB8_ALPHA8 ? 8 /* mutable format */ : 0);
-    ImageCreateInfo info = { 14, 0, flags, 1 /* 2D */, t->format, width, height, 1,
-                             levels, layers, 1, 0 /* optimal tiling */, usage, 0, 0, 0, 0 /* undefined */ };
+    ExternalMemoryInfo external_image = { 1000072001, 0, 0x200 /* dma-buf */ };
+    ImageCreateInfo info = { 14, exported ? &external_image : 0, flags, 1 /* 2D */, t->format, width, height, 1,
+                             levels, layers, 1, exported ? 1 /* linear */ : 0 /* optimal tiling */, usage, 0, 0, 0, 0 /* undefined */ };
     check(vk.CreateImage(s.device, &info, 0, &t->image), "vkCreateImage");
     MemoryRequirements needs;
     vk.GetImageMemoryRequirements(s.device, t->image, &needs);
-    check(vk.BindImageMemory(s.device, t->image, allocate(needs, MEMORY_DEVICE_LOCAL, 0), 0), "vkBindImageMemory");
+    Object memory;
+    if (exported) {
+        DedicatedAllocateInfo dedicated = { 1000127001, 0, t->image, 0 };
+        ExternalMemoryInfo external_memory = { 1000072002, &dedicated, 0x200 };
+        u32 type = 0;
+        while (!(needs.type_bits >> type & 1)) type++;
+        MemoryAllocateInfo allocation = { 5, &external_memory, needs.size, type };
+        check(vk.AllocateMemory(s.device, &allocation, 0, &memory), "vkAllocateMemory");
+        MemoryGetFdInfo fd_info = { 1000074002, 0, memory, 0x200 };
+        check(vk.GetMemoryFdKHR(s.device, &fd_info, &exported->fd), "vkGetMemoryFdKHR");
+        u32 subresource[3] = { ASPECT_COLOR, 0, 0 };
+        SubresourceLayout layout;
+        vk.GetImageSubresourceLayout(s.device, t->image, subresource, &layout);
+        exported->stride = (u32)layout.row_pitch, exported->offset = (u32)layout.offset;
+        exported->fourcc = 0x34324258;   /* XB24: R, G, B bytes then one ignored, which is how RGBA8 sits in memory */
+        exported->modifier = 0;   /* linear */
+    } else {
+        memory = allocate(needs, MEMORY_DEVICE_LOCAL, 0);
+    }
+    check(vk.BindImageMemory(s.device, t->image, memory, 0), "vkBindImageMemory");
     u32 view_type = target == GL_TEXTURE_2D ? 1 : target == GL_TEXTURE_CUBE_MAP ? 3 : 6 /* cube array */;
     ImageViewCreateInfo view = { 15, 0, 0, t->image, view_type, t->format, { 0, 0, 0, 0 }, t->aspect, 0, levels, 0, layers };
     check(vk.CreateImageView(s.device, &view, 0, &t->view), "vkCreateImageView");
@@ -620,9 +656,23 @@ static void generate(i32 count, u32 *ids, u32 *counter, u32 limit) {
 }
 
 static const u8 *get_string(u32 name) { (void)name; return (const u8 *)"Vulkan (our own SPIR-V)"; }
-static void gen_queries(i32 count, u32 *ids) { generate(count, ids, &s.query_count, ~0u); }
-static void query_counter(u32 id, u32 target) { (void)id, (void)target; }   /* ponytail: no per-pass GPU times on Vulkan yet */
-static void get_query(u32 id, u32 name, u64 *result) { (void)id, (void)name, *result = 0; }
+static void gen_queries(i32 count, u32 *ids) { generate(count, ids, &s.query_count, 65); }
+static void query_counter(u32 id, u32 target) {
+    (void)target;
+    if (s.queries_need_reset) {   /* once the last set has been read; a reset cannot go inside a render pass */
+        end_pass();
+        vk.CmdResetQueryPool(s.commands, s.queries, 0, 64);
+        s.queries_need_reset = 0;
+    }
+    vk.CmdWriteTimestamp(s.commands, 0x2000 /* bottom of pipe */, s.queries, id - 1);
+}
+static void get_query(u32 id, u32 name, u64 *result) {   /* in nanoseconds, as OpenGL gives them */
+    (void)name;
+    u64 ticks;
+    check(vk.GetQueryPoolResults(s.device, s.queries, id - 1, 1, 8, &ticks, 8, 1 | 2 /* 64-bit, wait */), "vkGetQueryPoolResults");
+    *result = (u64)((double)ticks * s.timestamp_period);
+    s.queries_need_reset = 1;
+}
 
 static u32 *capability(u32 what) {
     switch (what) {
@@ -767,10 +817,10 @@ static void bind_texture(u32 target, u32 id) {
     s.units[s.active_unit] = id, s.last_texture = id;
 }
 static void tex_storage_2d(u32 target, i32 levels, u32 format, i32 width, i32 height) {
-    create_texture(target, (u32)levels, format, (u32)width, (u32)height, target == GL_TEXTURE_CUBE_MAP ? 6 : 1);
+    create_texture(&s.textures[s.last_texture], target, (u32)levels, format, (u32)width, (u32)height, target == GL_TEXTURE_CUBE_MAP ? 6 : 1, 0);
 }
 static void tex_storage_3d(u32 target, i32 levels, u32 format, i32 width, i32 height, i32 depth) {
-    create_texture(target, (u32)levels, format, (u32)width, (u32)height, (u32)depth);
+    create_texture(&s.textures[s.last_texture], target, (u32)levels, format, (u32)width, (u32)height, (u32)depth, 0);
 }
 static void copy_image(u32 source, u32 source_target, i32 source_level, i32 sx, i32 sy, i32 sz,
                        u32 destination, u32 destination_target, i32 destination_level, i32 dx, i32 dy, i32 dz, i32 width, i32 height, i32 depth) {
@@ -846,6 +896,15 @@ static void bind_sampler(u32 unit, u32 id) { s.unit_samplers[unit] = id; }
 
 static void unsupported(void) { fail("vkgl: the viewer called an OpenGL function this layer does not have"); }
 
+/* The viewer's gl_export_texture: the texture made again in memory the desktop can show directly.
+   ponytail: the first image is left behind, once per shown buffer. */
+int vkgl_export_texture(u32 texture, GpuBuffer *buffer) {
+    Texture *t = &s.textures[texture];
+    if (t->format != 37 /* R8G8B8A8_UNORM */ || t->levels != 1) fail("vkgl: only one-level RGBA8 textures can be shown");
+    create_texture(t, t->target, 1, GL_RGBA8, t->width, t->height, 1, buffer);
+    return 1;
+}
+
 /* ---------------------------------------------------------------- start and stop */
 
 static void choose_device(int validate) {
@@ -859,7 +918,11 @@ static void choose_device(int validate) {
 #define LOAD_VK(result, name, parameters) \
     if (!(vk.name = (result (*) parameters)vkGetInstanceProcAddr(s.instance, "vk" #name))) fail("Vulkan function missing: vk" #name);
     VKGL_FUNCTIONS(LOAD_VK)
-    if (validate) check(vk.CreateDebugUtilsMessengerEXT(s.instance, &messenger, 0, &s.messenger), "vkCreateDebugUtilsMessengerEXT");
+    if (validate) {   /* an extension's function, there only when the extension was asked for */
+        i32 (*create_messenger)(Handle, const DebugMessengerCreateInfo *, const void *, Object *) =
+            (i32 (*)(Handle, const DebugMessengerCreateInfo *, const void *, Object *))vkGetInstanceProcAddr(s.instance, "vkCreateDebugUtilsMessengerEXT");
+        check(create_messenger(s.instance, &messenger, 0, &s.messenger), "vkCreateDebugUtilsMessengerEXT");
+    }
 
     Handle devices[8];
     u32 count = 8;
@@ -877,6 +940,8 @@ static void choose_device(int validate) {
     print("Vulkan device: ");
     print((const char *)properties + 20);
     print("\n");
+    /* VkPhysicalDeviceProperties: the device's limits start at byte 296; timestampPeriod is 424 into them */
+    memcpy(&s.timestamp_period, (const u8 *)properties + 296 + 424, 4);
     vk.GetPhysicalDeviceMemoryProperties(s.physical, &s.memory);
 }
 
@@ -887,7 +952,8 @@ int vkgl_start(int validate) {
     features[2] = features[19] = features[25] = features[26] = features[29] = 1;
     float priority = 1;
     QueueCreateInfo queue = { 2, 0, 0, s.family, 1, &priority };
-    DeviceCreateInfo device = { 3, 0, 0, 1, &queue, 0, 0, 0, 0, features };
+    const char *extensions[2] = { "VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf" };   /* to hand frames to the desktop */
+    DeviceCreateInfo device = { 3, 0, 0, 1, &queue, 0, 0, 2, extensions, features };
     check(vk.CreateDevice(s.physical, &device, 0, &s.device), "vkCreateDevice");
     vk.GetDeviceQueue(s.device, s.family, 0, &s.queue);
 
@@ -900,6 +966,9 @@ int vkgl_start(int validate) {
     PoolSize sizes[4] = { { 6, 4096 }, { 1, 32768 }, { 3, 4096 }, { 7, 16384 } };
     DescriptorPoolCreateInfo descriptors = { 33, 0, 0, 8192, 4, sizes };
     check(vk.CreateDescriptorPool(s.device, &descriptors, 0, &s.descriptor_pool), "vkCreateDescriptorPool");
+    QueryPoolCreateInfo queries = { 11, 0, 0, 2 /* timestamps */, 64, 0 };
+    check(vk.CreateQueryPool(s.device, &queries, 0, &s.queries), "vkCreateQueryPool");
+    s.queries_need_reset = 1;
     begin_commands();
 
     s.depth_func = GL_LESS, s.depth_write = 1, s.clear_depth = 1;

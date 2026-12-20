@@ -137,6 +137,7 @@ u32 gl_link(u32 first_shader, u32 second_shader);   /* second may be 0, for a co
 #include "shader.h"
 int vkgl_start(int validate);
 void vkgl_stop(void);
+int vkgl_export_texture(u32 texture, GpuBuffer *buffer);   /* as gl_export_texture */
 u32 vkgl_program(void);
 void vkgl_stage(u32 program, const Spirv *spirv, ShaderStage stage);
 

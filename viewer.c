@@ -1360,10 +1360,10 @@ int viewer_main(const char *scene_path, int screenshot, int validate, int own, i
     } else {
         window_open("Scratch Engine - Scene Viewer", v.width, v.height);
         window_fullscreen();
-        for (u32 i = 0; i < 3 && !on_vulkan; i++) {   /* ponytail: on Vulkan, frames go through the CPU until it exports its own */
+        for (u32 i = 0; i < 3; i++) {
             GpuBuffer buffer;
             u32 image = texture(GL_TEXTURE_2D, GL_RGBA8, v.width, v.height, 1, GL_NEAREST);
-            if (!gl_export_texture(image, &buffer) || window_add_gpu_buffer(&buffer) != (int)i) break;
+            if (!(on_vulkan ? vkgl_export_texture(image, &buffer) : gl_export_texture(image, &buffer)) || window_add_gpu_buffer(&buffer) != (int)i) break;
             v.shown[i] = image;
             v.shown_target[i] = target(1, &v.shown[i], 0);
             v.shown_count++;
