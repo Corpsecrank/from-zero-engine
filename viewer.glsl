@@ -982,8 +982,16 @@ float box_entry(vec3 origin, vec3 inverse_direction, vec4 low, vec4 high, float 
 /* A ray usually needs about 50 steps, but one grazing along a floor or wall can need over a
    thousand, and a wave of 64 rays runs as long as its slowest. Nearer children go first, so by
    this budget the ray has almost always met its true hit already; it keeps the best so far. One
-   that found nothing by then reports UNKNOWN, never a miss, or indoor rays would see the sky. */
-const uint TRACE_STEPS = 480u, MISSED = 0xFFFFFFFFu, UNKNOWN = 0xFFFFFFFEu;
+   that found nothing by then reports UNKNOWN, never a miss, or indoor rays would see the sky.
+   Reflection rays get less: an unknown one falls back to the reflection cube and the screen-space
+   hit on top, which look the same, and it halves the pass (5.0 to 2.4 ms over the pool). Probe
+   rays darken the bounce light below 480. */
+#ifdef REFLECTION_TRACE_COMPUTE
+const uint TRACE_STEPS = 200u;
+#else
+const uint TRACE_STEPS = 480u;
+#endif
+const uint MISSED = 0xFFFFFFFFu, UNKNOWN = 0xFFFFFFFEu;
 
 /* Closest triangle along the ray, nearer child first, skipping boxes beyond the closest hit so far. */
 float trace(vec3 origin, vec3 direction, float limit, out uint hit) {
