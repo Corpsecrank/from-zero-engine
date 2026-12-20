@@ -327,7 +327,7 @@ static void create_texture(Texture *t, u32 target, u32 levels, u32 format, u32 w
     t->target = target, t->format = vk_format(format), t->aspect = depth ? ASPECT_DEPTH : ASPECT_COLOR;
     t->width = width, t->height = height, t->levels = levels, t->layers = layers;
     u32 usage = 1 | 2 | 4 /* transfer source and destination, sampled */ | (depth ? 0x20 : 0x10) | (storable ? 8 : 0);
-    u32 flags = (target == GL_TEXTURE_2D ? 0 : 0x10 /* cube compatible */) | (format == GL_SRGB8_ALPHA8 ? 8 /* mutable format */ : 0);
+    u32 flags = target == GL_TEXTURE_2D ? 0 : 0x10 /* cube compatible */;
     ExternalMemoryInfo external_image = { 1000072001, 0, 0x200 /* dma-buf */ };
     ImageCreateInfo info = { 14, exported ? &external_image : 0, flags, 1 /* 2D */, t->format, width, height, 1,
                              levels, layers, 1, exported ? 1 /* linear */ : 0 /* optimal tiling */, usage, 0, 0, 0, 0 /* undefined */ };
@@ -362,16 +362,12 @@ static void create_texture(Texture *t, u32 target, u32 levels, u32 format, u32 w
     vk.CmdPipelineBarrier(s.commands, ALL_COMMANDS, ALL_COMMANDS, 0, 0, 0, 0, 0, 1, &to_general);
 }
 
-/* OpenGL writes colour into an sRGB texture unconverted unless GL_FRAMEBUFFER_SRGB is on, which the
-   viewer never turns on; Vulkan always converts. So sRGB textures are drawn into as plain bytes. */
-static u32 drawn_format(u32 format) { return format == 43 /* R8G8B8A8_SRGB */ ? 37 /* R8G8B8A8_UNORM */ : format; }
-
 static Object attachment_view(Attachment a) {
     for (u32 i = 0; i < s.attachment_view_count; i++)
         if (s.attachment_views[i].texture == a.texture && s.attachment_views[i].level == a.level && s.attachment_views[i].layer == a.layer)
             return s.attachment_views[i].view;
     const Texture *t = &s.textures[a.texture];
-    ImageViewCreateInfo info = { 15, 0, 0, t->image, 1 /* 2D */, drawn_format(t->format), { 0, 0, 0, 0 }, t->aspect, a.level, 1, a.layer, 1 };
+    ImageViewCreateInfo info = { 15, 0, 0, t->image, 1 /* 2D */, t->format, { 0, 0, 0, 0 }, t->aspect, a.level, 1, a.layer, 1 };
     Object view;
     check(vk.CreateImageView(s.device, &info, 0, &view), "vkCreateImageView");
     if (s.attachment_view_count == 256) fail("vkgl: too many attachment views");
@@ -402,7 +398,7 @@ static Framebuffer *bound_framebuffer(void) { return &s.framebuffers[s.framebuff
 
 static u32 attachment_formats(const Framebuffer *f, u32 formats[5]) {   /* colours, then depth; returns the colour count */
     u32 count = 0;
-    while (count < 4 && f->colors[count].texture) formats[count] = drawn_format(s.textures[f->colors[count].texture].format), count++;
+    while (count < 4 && f->colors[count].texture) formats[count] = s.textures[f->colors[count].texture].format, count++;
     for (u32 i = count; i < 4; i++) formats[i] = 0;
     formats[4] = f->depth.texture ? s.textures[f->depth.texture].format : 0;
     return count;
@@ -680,7 +676,7 @@ static u32 *capability(u32 what) {
     case GL_BLEND: return &s.blend;
     case GL_POLYGON_OFFSET_FILL: return &s.polygon_offset;
     }
-    return 0;   /* seamless cube maps and program point size are always on in Vulkan */
+    return 0;   /* seamless cube maps, program point size and sRGB encoding are always on in Vulkan */
 }
 static void enable(u32 what) { u32 *c = capability(what); if (c) *c = 1; }
 static void disable(u32 what) { u32 *c = capability(what); if (c) *c = 0; }

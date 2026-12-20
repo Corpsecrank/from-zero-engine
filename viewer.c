@@ -1289,6 +1289,7 @@ int viewer_main(const char *scene_path, int screenshot, int validate, int own, i
     if (on_vulkan) vkgl_start(validate);
     else if (!gl_context_start(4, 6, validate)) fail("the scene viewer needs OpenGL 4.6");
     gl.Enable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
+    gl.Enable(GL_FRAMEBUFFER_SRGB);   /* the g-buffer's albedo is sRGB: encoded when drawn, decoded when read */
     gl.PixelStorei(GL_PACK_ALIGNMENT, 4);
     upload_scene();
     create_targets();
