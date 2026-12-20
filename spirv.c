@@ -16,7 +16,7 @@ enum {
     OpTypeSampledImage = 27, OpTypeArray = 28, OpTypeRuntimeArray = 29, OpTypeStruct = 30, OpTypePointer = 32, OpTypeFunction = 33,
     OpConstantTrue = 41, OpConstantFalse = 42, OpConstant = 43, OpFunction = 54, OpFunctionParameter = 55, OpFunctionEnd = 56,
     OpFunctionCall = 57, OpVariable = 59, OpLoad = 61, OpStore = 62, OpAccessChain = 65, OpDecorate = 71, OpMemberDecorate = 72,
-    OpVectorExtractDynamic = 77, OpVectorShuffle = 79, OpCompositeConstruct = 80, OpCompositeExtract = 81,
+    OpVectorExtractDynamic = 77, OpVectorShuffle = 79, OpCompositeConstruct = 80, OpCompositeExtract = 81, OpCompositeInsert = 82,
     OpImageSampleImplicitLod = 87, OpImageSampleExplicitLod = 88, OpImageSampleDrefImplicitLod = 89, OpImageSampleDrefExplicitLod = 90,
     OpImageFetch = 95, OpImageRead = 98, OpImageWrite = 99, OpImage = 100, OpImageQuerySizeLod = 103, OpImageQuerySize = 104,
     OpImageQueryLod = 105, OpConvertFToU = 109, OpConvertFToS = 110, OpConvertSToF = 111, OpConvertUToF = 112, OpBitcast = 124,
@@ -466,6 +466,8 @@ static void interface_variables(Spirv *out) {
 /* ---------------------------------------------------------------- control flow state */
 
 static u32 current_label;
+static int in_main;   /* the statements being written are main's */
+static void depth_to_vulkan(void);
 static int terminated;
 static struct { u32 merge, next; } loops[32];   /* break and continue targets */
 static u32 loop_count;
@@ -1042,6 +1044,7 @@ static void statement(const Node *n) {
     case NODE_BREAK: branch(loops[loop_count - 1].merge); break;
     case NODE_CONTINUE: branch(loops[loop_count - 1].next); break;
     case NODE_RETURN:
+        if (in_main) depth_to_vulkan();
         if (n->a) OP(code, OpReturnValue, value(n->a));
         else OP(code, OpReturn);
         terminated = 1;
@@ -1056,6 +1059,18 @@ static void statement(const Node *n) {
 }
 
 /* ---------------------------------------------------------------- functions */
+
+/* OpenGL clips depth to -w..w and Vulkan to 0..w: a vertex stage leaving main moves z there, so
+   the depth buffer holds the same values as on OpenGL and the shaders that read it need no change. */
+static void depth_to_vulkan(void) {
+    u32 position = builtin_ids[BUILTIN_POSITION];
+    if (shader->stage != STAGE_VERTEX || !position) return;
+    const Type *scalar = numeric_type(BASE_FLOAT, 1, 1), *vector = numeric_type(BASE_FLOAT, 4, 1);
+    u32 p = INSTRUCTION(OpLoad, plain(vector), position);
+    u32 z = INSTRUCTION(OpCompositeExtract, plain(scalar), p, 2), w = INSTRUCTION(OpCompositeExtract, plain(scalar), p, 3);
+    u32 depth = INSTRUCTION(OpFMul, plain(scalar), INSTRUCTION(OpFAdd, plain(scalar), z, w), constant_bits(scalar, 0x3F000000u /* 0.5 */));
+    OP(code, OpStore, position, INSTRUCTION(OpCompositeInsert, plain(vector), depth, p, 2));
+}
 
 static void function_body(const Function *f) {
     variables.count = body.count = 0;
@@ -1089,8 +1104,10 @@ static void function_body(const Function *f) {
             if (s->used && s->initializer && (s->storage == STORAGE_CONSTANT || s->storage == STORAGE_PRIVATE))
                 OP(code, OpStore, s->id, value(s->initializer));
         }
+    in_main = f == shader->main;
     statements(f->body);
     if (!terminated) {
+        if (in_main) depth_to_vulkan();
         if (f->return_type->kind == KIND_VOID) OP(code, OpReturn);
         else OP(code, OpUnreachable);
     }

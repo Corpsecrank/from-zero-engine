@@ -56,7 +56,7 @@ void load_gltf(const char *path, Scene *scene);   /* fails with a message on any
 int decode_png(const u8 *file, u64 size, Image *image);
 int decode_jpeg(const u8 *file, u64 size, Image *image);
 
-int viewer_main(const char *scene_path, int screenshot, int validate, int own_shaders);
+int viewer_main(const char *scene_path, int screenshot, int validate, int own_shaders, int vulkan);
 int viewer_check_shaders(void);   /* --check-shaders: every stage through spirv.c into Vulkan with validation */   /* own_shaders: through our compiler (shader.c) */
 
 #endif

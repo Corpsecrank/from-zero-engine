@@ -257,13 +257,14 @@ static void print_profile(void) {
 }
 
 static int own_shaders;   /* --own-shaders: each stage through our compiler and back to GLSL, to check the compiler; 2 for --check-shaders */
+static int on_vulkan;     /* --backend vulkan: OpenGL calls done by vkgl.c, shaders as our SPIR-V */
 static u32 checked_stages;
 
 int vulkan_check_begin(void);
 void vulkan_check_module(const u32 *words, u32 count);
 int vulkan_check_end(void);
 
-static void check_stage(const char *stage_name, ShaderStage stage) {
+static Spirv spirv_stage(const char *stage_name, ShaderStage stage) {
     char error[256];
     Spirv spirv;
     const Shader *shader = shader_compile(viewer_glsl, stage_name, stage, error, sizeof error);
@@ -271,6 +272,11 @@ static void check_stage(const char *stage_name, ShaderStage stage) {
         print(stage_name), print(": "), print(error), print("\n");
         fail("our shader compiler refused viewer.glsl");
     }
+    return spirv;
+}
+
+static void check_stage(const char *stage_name, ShaderStage stage) {
+    Spirv spirv = spirv_stage(stage_name, stage);
     vulkan_check_module(spirv.words, spirv.word_count);
     checked_stages++;
 }
@@ -290,6 +296,16 @@ static u32 own_shader(u32 kind, const char *stage_name, ShaderStage stage) {
 }
 
 static u32 program(const char *vertex_stage, const char *fragment_stage) {
+    if (on_vulkan) {   /* vertex before fragment: the fragment stage takes its input locations from it */
+        u32 p = vkgl_program();
+        Spirv first = spirv_stage(vertex_stage, fragment_stage ? STAGE_VERTEX : STAGE_COMPUTE);
+        vkgl_stage(p, &first, fragment_stage ? STAGE_VERTEX : STAGE_COMPUTE);
+        if (fragment_stage) {
+            Spirv second = spirv_stage(fragment_stage, STAGE_FRAGMENT);
+            vkgl_stage(p, &second, STAGE_FRAGMENT);
+        }
+        return p;
+    }
     if (own_shaders == 2) {   /* vertex before fragment: the fragment stage takes its input locations from it */
         check_stage(vertex_stage, fragment_stage ? STAGE_VERTEX : STAGE_COMPUTE);
         if (fragment_stage) check_stage(fragment_stage, STAGE_FRAGMENT);
@@ -1253,8 +1269,9 @@ static void add_pool(Scene *s) {
         }
 }
 
-int viewer_main(const char *scene_path, int screenshot, int validate, int own) {
+int viewer_main(const char *scene_path, int screenshot, int validate, int own, int vulkan) {
     own_shaders = own;
+    on_vulkan = vulkan;
     double start = now_seconds();
     load_gltf(scene_path, &v.scene);
     add_pool(&v.scene);
@@ -1269,7 +1286,8 @@ int viewer_main(const char *scene_path, int screenshot, int validate, int own) {
     v.height = 1080;
     v.render_width = (u32)(v.width * RENDER_SCALE);
     v.render_height = (u32)(v.height * RENDER_SCALE);
-    if (!gl_context_start(4, 6, validate)) fail("the scene viewer needs OpenGL 4.6");
+    if (on_vulkan) vkgl_start(validate);
+    else if (!gl_context_start(4, 6, validate)) fail("the scene viewer needs OpenGL 4.6");
     gl.Enable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
     gl.PixelStorei(GL_PACK_ALIGNMENT, 4);
     upload_scene();
@@ -1342,7 +1360,7 @@ int viewer_main(const char *scene_path, int screenshot, int validate, int own) {
     } else {
         window_open("Scratch Engine - Scene Viewer", v.width, v.height);
         window_fullscreen();
-        for (u32 i = 0; i < 3; i++) {
+        for (u32 i = 0; i < 3 && !on_vulkan; i++) {   /* ponytail: on Vulkan, frames go through the CPU until it exports its own */
             GpuBuffer buffer;
             u32 image = texture(GL_TEXTURE_2D, GL_RGBA8, v.width, v.height, 1, GL_NEAREST);
             if (!gl_export_texture(image, &buffer) || window_add_gpu_buffer(&buffer) != (int)i) break;
@@ -1394,10 +1412,11 @@ int viewer_main(const char *scene_path, int screenshot, int validate, int own) {
             }
         }
     }
-    gl_context_stop();
+    if (on_vulkan) vkgl_stop();
+    else gl_context_stop();
     if (validate) {
         print_number(gl_debug_messages);
-        print(" OpenGL validation messages\n");
+        print(on_vulkan ? " Vulkan validation messages\n" : " OpenGL validation messages\n");
     }
     return validate && gl_debug_messages ? 1 : 0;
 }

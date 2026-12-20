@@ -894,11 +894,11 @@ int engine_main(int argument_count, char **arguments) {
             }
             i++;
         } else {
-            fail("usage: scratch-engine [--backend name | --scene file.gltf [--own-shaders] | --check-shaders] [--validate] [--screenshot | --compare]");
+            fail("usage: scratch-engine [--backend name | --scene file.gltf [--own-shaders | --backend vulkan] | --check-shaders] [--validate] [--screenshot | --compare]");
         }
     }
 #ifdef GPU_BACKENDS
-    if (scene) return viewer_main(scene, screenshot, validate, own_shaders);
+    if (scene) return viewer_main(scene, screenshot, validate, own_shaders, backend == &vulkan_backend);
 #endif
 
     build_textures();

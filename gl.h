@@ -132,4 +132,12 @@ extern u32 gl_debug_messages;
 u32 gl_shader(u32 kind, u32 part_count, const char *const *parts);
 u32 gl_link(u32 first_shader, u32 second_shader);   /* second may be 0, for a compute program */
 
+/* vkgl.c: the functions above done with Vulkan, for the scene viewer on --backend vulkan. Programs
+   come from our compiler: a program, then its stages, vertex before fragment, or one compute stage. */
+#include "shader.h"
+int vkgl_start(int validate);
+void vkgl_stop(void);
+u32 vkgl_program(void);
+void vkgl_stage(u32 program, const Spirv *spirv, ShaderStage stage);
+
 #endif
