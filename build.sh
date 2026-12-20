@@ -39,6 +39,7 @@ macos)
     echo "Compiled build/macos/*.o. Link on a Mac with: cc build/macos/*.o -framework Metal -lobjc -o scratch-engine-metal" ;;
 test)
     mkdir -p build/msl
+    rm -f build/msl/*.metal   # this run's stages only, not ones since renamed
     : > build/msl/metal_stdlib   # the real one is Apple's; metal_check.h stands in
     cc -O2 -Wall -Wextra -ffreestanding -o build/physics-test physics_test.c physics.c -lm && build/physics-test
     cc -O2 -Wall -Wextra -ffreestanding -o build/shader-test shader_test.c shader.c glsl.c msl.c && build/shader-test
