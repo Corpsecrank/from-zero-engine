@@ -57,9 +57,22 @@ Each frame, all built from published work (cited in `viewer.glsl`):
 | Physics | rigid balls and crates thrown into the scene, colliding with Sponza's triangles through the BVH and with each other, floating by buoyancy and making wakes (`physics.c`) |
 | Exposure, tone | metered auto exposure; ACES filmic (Hill's fit) |
 
-About 15-24 ms a frame at 1080p on an RX 580 (40-50 fps live), zero OpenGL debug messages.
-Not done yet: the scene viewer runs on OpenGL only; Vulkan, DX12 and Metal
-need a shader compiler of our own first. No skinned meshes.
+About 9.5-17 ms of GPU work a frame at 1080p on an RX 580, zero OpenGL debug
+messages. `--screenshot` prints the GPU time of every pass.
+
+Not done yet: the scene viewer runs on OpenGL only. Our own shader compiler
+(below) already turns all of `viewer.glsl` into valid SPIR-V; running the
+renderer on Vulkan, then DX12 and Metal, is next. No skinned meshes.
+
+## Our own shader compiler
+
+    ./build.sh test                                                          # compiles every stage, refuses bad shaders, physics checks
+    ./scratch-engine-gpu --scene materials/Sponza/Sponza.gltf --own-shaders  # renderer on GLSL regenerated from our parse tree
+    ./scratch-engine-gpu --check-shaders                                     # every stage as our SPIR-V, under the Vulkan validation layer
+
+A preprocessor, lexer and type-checking parser (`shader.c`) turn `viewer.glsl`
+into a typed tree. `glsl.c` writes it back as GLSL (the renderer runs on it
+pixel-identically) and `spirv.c` writes SPIR-V 1.3 (0 validation messages).
 
 ## Proof it uses no libraries
 
@@ -91,6 +104,8 @@ need a shader compiler of our own first. No skinned meshes.
 - `gl.h` OpenGL declarations shared by `opengl.c` and the scene viewer
 - `loaders.c` JSON, glTF, PNG and JPEG readers; `bvh.c` the ray-tracing BVH builder
 - `viewer.c`, `viewer.glsl` the scene viewer and all its shaders
+- `physics.c` balls and crates against the scene's triangles; `physics_test.c` its checks
+- `shader.h`, `shader.c`, `glsl.c`, `spirv.c` our GLSL compiler; `shader_test.c` its checks
 
 GPU backends render off-screen and read the frame back, so every backend
 presents through the same hand-written window code.
