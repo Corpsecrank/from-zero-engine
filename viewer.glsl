@@ -744,9 +744,9 @@ vec3 light_glow(uint i, vec3 start, vec3 direction, float distance, float time, 
     vec3 closest = start + direction * clamp(along, 0.0, distance);
     float density = air_density(closest, time);
     float shadow = 0.0;
-    for (int k = 0; k < 4; k++) {
-        float t = clamp(along + across * 2.0 * (float(k) + noise - 2.0), 0.0, distance);
-        shadow += 0.25 * local_shadow(light_shadows, i, start + direction * t, vec3(0.0), 0.0, 1);
+    for (int k = 0; k < 2; k++) {
+        float t = clamp(along + across * 4.0 * (float(k) + noise - 1.0), 0.0, distance);
+        shadow += 0.5 * local_shadow(light_shadows, i, start + direction * t, vec3(0.0), 0.0, 1);
     }
     return light_color[i].rgb * through * density * shadow * exp(-density * clamp(along, 0.0, distance)) / (4.0 * PI);   /* isotropic */
 }
@@ -758,7 +758,7 @@ void main() {
     vec3 start = camera.xyz, ray = world_from_depth(uv, textureLod(depth_map, uv, 0.0).r) - start;
     float distance = min(length(ray), FOG_REACH);
     vec3 direction = ray / length(ray);
-    const int STEPS = 24;
+    const int STEPS = 16;   /* jittered each frame, and anti-aliasing averages the frames */
     float step_length = distance / float(STEPS), noise = pixel_noise(gl_FragCoord.xy);
     float g = 0.6, mu = dot(direction, sun.xyz);
     float phase = (1.0 - g * g) / (4.0 * PI * pow(1.0 + g * g - 2.0 * g * mu, 1.5));   /* Henyey-Greenstein: dust scatters forward */
