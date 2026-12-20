@@ -4,6 +4,7 @@
 # ./build.sh windows  DX12 build (fzengine-dx12.exe); needs lld-link (sudo apt install lld)
 # ./build.sh macos    Metal build, compiled only: linking and running it needs a Mac
 # ./build.sh test     crate physics and shader compiler checks
+# ./build.sh doom     fzdoom: Doom (doomgeneric, GPL-2.0, in ports/doom) on FZEngine's Linux platform layer
 set -e
 cd "$(dirname "$0")"   # paths below, and the .incbin paths in viewer.c, are from the repository root
 INCLUDES="-Isrc/core -Isrc/platform -Isrc/backends -Isrc/renderer -Isrc/shader -Isrc/game"
@@ -54,6 +55,19 @@ test)
             || { echo "MSL FAIL  $stage"; exit 1; }
     done
     echo "$(ls build/msl/*.metal | wc -l) stages of MSL checked" ;;
+doom)
+    # Doom uses the C library, so this is the one build that links it. linux.c is compiled as for the
+    # engine, then its _start is made local so the C library's start-up runs; ports/doom/fz_platform.c
+    # hands argc, argv and the environment to linux.c from main. The engine builds are unaffected.
+    mkdir -p build/doom
+    cc $LINUX_FLAGS -c src/platform/linux.c -o build/doom/linux.o
+    objcopy --localize-symbol=_start build/doom/linux.o
+    cc $FLAGS -fno-pie -fno-tree-loop-distribute-patterns -c ports/doom/fz_platform.c -o build/doom/fz_platform.o
+    for source in ports/doom/doomgeneric/*.c ports/doom/doomgeneric_fzengine.c; do
+        cc -O2 -w -fno-pie -DNORMALUNIX -DLINUX -D_DEFAULT_SOURCE -Iports/doom/doomgeneric -c "$source" -o "build/doom/$(basename "$source" .c).o"
+    done
+    cc -no-pie -o fzdoom build/doom/*.o -lm
+    echo "Built fzdoom. Run it with a WAD: ./fzdoom -iwad path/to/doom1.wad (or freedoom1.wad)" ;;
 *)
     cc $LINUX_FLAGS -static -o fzengine src/core/engine.c src/platform/linux.c ;;
 esac

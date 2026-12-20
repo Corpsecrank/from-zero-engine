@@ -23,6 +23,7 @@ was built in that time, what works and what doesn't yet.
 - [Highlights](#highlights)
 - [Quick start (Linux)](#quick-start-linux)
 - [The demo](#the-demo)
+- [Doom on FZEngine](#doom-on-fzengine)
 - [Writing a game](#writing-a-game)
 - [The renderer](#the-renderer)
 - [Our own shader compiler](#our-own-shader-compiler)
@@ -149,6 +150,18 @@ fzengine [--backend name | --scene file.gltf [--own-shaders | --backend vulkan] 
 | `--own-shaders` | with `--scene` on OpenGL: compile every shader through our compiler and run on its GLSL |
 | `--check-shaders` | every shader stage as our SPIR-V, created as Vulkan modules under the validation layer |
 
+## Doom on FZEngine
+
+[`ports/doom`](ports/doom) runs the original Doom engine (through doomgeneric,
+GPL v2) on FZEngine's own Wayland window, keyboard, mouse and clock:
+
+```sh
+./build.sh doom && ./fzdoom -iwad freedoom1.wad
+```
+
+It is a separate port, not part of the engine: Doom uses the C library, and its
+GPL licence covers only that folder. See its [README](ports/doom/README.md).
+
 ## Writing a game
 
 A game is one C file that includes `game.h` and supplies two functions:
@@ -257,6 +270,7 @@ Tried it on something else? Please open an issue with the output of
 ├── tests/           physics_test.c, shader_test.c
 ├── assets/          font.sdf, avocado-icon.png, NotoSans-OFL.txt
 ├── tools/           font_bake.py
+├── ports/doom/      Doom (doomgeneric, GPL v2) on FZEngine's platform layer
 ├── docs/            the 8-hour overview, water physics notes, screenshots
 ├── build.sh         every build and the tests
 ├── AGENTS.md        a full guide to the code, for AI coding agents and new contributors
@@ -275,6 +289,7 @@ Tried it on something else? Please open an issue with the output of
 | `tests` | physics checks and shader compiler checks (`./build.sh test`) |
 | `assets` | the baked font (embedded into the program), the demo's HUD icon, the font's license |
 | `tools` | `font_bake.py`, which baked `font.sdf` once from Noto Sans |
+| `ports/doom` | Doom through doomgeneric on FZEngine's Linux platform layer; GPL v2, uses the C library, built only by `./build.sh doom` |
 | `docs` | notes and screenshots |
 
 `build.sh` changes to the repository root itself, so it can be run from anywhere.
@@ -288,7 +303,8 @@ code fits together.
 
 ## Licenses
 
-FZEngine is under the MIT license ([`LICENSE`](LICENSE)). The font in
+FZEngine is under the MIT license ([`LICENSE`](LICENSE)). The Doom port in
+`ports/doom` is under the GNU GPL v2 ([`ports/doom/LICENSE`](ports/doom/LICENSE)). The font in
 `assets/font.sdf` is made from Noto Sans, under the SIL Open Font License 1.1
 ([`assets/NotoSans-OFL.txt`](assets/NotoSans-OFL.txt)). The test assets aren't
 part of this repository; each comes with its own license.

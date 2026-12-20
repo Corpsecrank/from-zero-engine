@@ -49,7 +49,8 @@ however good it is otherwise.
    outside symbols are: Linux system calls; `kernel32.dll` on Windows;
    `libSystem` on macOS; GPU driver entry points (`vkGetInstanceProcAddr`,
    `egl*`, the D3D12 exports, `objc_msgSend`). The C library is allowed only in
-   `tests/` and `tools/font_bake.py`.
+   `tests/` and `tools/font_bake.py`, and in `ports/doom`, a separate GPL v2 port
+   of Doom that is not part of the engine (see below).
 2. **`nm` must stay clean.** `nm fzengine | grep ' U '` prints nothing.
    `nm -D --undefined-only fzengine-gpu` lists only `vkGetInstanceProcAddr`
    and the `egl*` functions. Adding a new one needs a stated reason.
@@ -83,6 +84,7 @@ the whole build.
 | `./build.sh test` | `build/physics-test`, `build/shader-test`, `build/msl/*.metal` | runs them; uses the C library and `clang++` |
 | `./build.sh windows` | `fzengine-dx12.exe` | cross build with clang + `lld-link` + `llvm-dlltool` |
 | `./build.sh macos` | `build/macos/*.o` | compiles only; linking needs a Mac |
+| `./build.sh doom` | `fzdoom` | Doom (doomgeneric) on `linux.c`; links the C library; see `ports/doom/README.md` |
 
 Each build takes a few seconds. `build.sh` changes to the repository root
 itself, because every path in it is relative to the root, and so are the
@@ -141,6 +143,7 @@ src/game/      game.h demo.c
 tests/         physics_test.c shader_test.c
 assets/        font.sdf avocado-icon.png NotoSans-OFL.txt
 tools/         font_bake.py
+ports/doom/    Doom port: doomgeneric/ (GPL v2), doomgeneric_fzengine.c, fz_platform.c
 docs/          overview, water physics notes, screenshots
 ```
 
@@ -550,6 +553,18 @@ Write the platform layer against `engine.h` first (output, files, time,
 exit), then a test-scene `Backend`, and get `--compare` passing. The full
 renderer needs the `gl`-table approach (`vkgl.c`) or a new shader back end
 (DXBC for Direct3D 12 is the planned one). Coordinate in an issue first.
+
+### The Doom port (`ports/doom`)
+
+A separate program, `fzdoom`: doomgeneric's Doom with its platform functions
+implemented on FZEngine's `linux.c`. The rules for it differ from the engine's:
+it uses the C library and it is GPL v2. Keep it that way round: **nothing in
+`src/` may include or depend on `ports/`**, and GPL code must never move into
+`src/`. Vendored files in `ports/doom/doomgeneric/` stay as released; change the
+two glue files instead. `linux.c` is linked unmodified, with its `_start` made
+local by `objcopy` in `build.sh`. Check changes headless:
+`./fzdoom -iwad freedoom1.wad --headless-frames 600 frame.ppm` (frame 60 is the
+title screen, frame 600 shows the attract demo in level 1).
 
 ## 15. Pitfalls
 
