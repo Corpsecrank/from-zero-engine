@@ -26,11 +26,11 @@ static void put_number(u64 value) {
 
 /* Nine significant digits as an integer and a power of ten: 123456789e-8. Scaling in double is
    exact enough that the nearest float to what is written is the one we started from. */
-static void put_float(float value) {
+char *shader_float_text(char *text, float value) {
     u32 bits;
     memcpy(&bits, &value, 4);
-    if (bits & 0x80000000u) put("-"), value = -value;
-    if (value == 0.0f) return put("0.0");
+    if (bits & 0x80000000u) *text++ = '-', value = -value;
+    if (value == 0.0f) return append_text(text, "0.0");
     double v = value;
     i32 exponent = 0;
     while (v >= 1e9) v /= 10, exponent++;
@@ -38,9 +38,15 @@ static void put_float(float value) {
     u64 digits = (u64)(v + 0.5);
     if (digits >= 1000000000ull) digits /= 10, exponent++;
     while (digits % 10 == 0 && exponent < 0) digits /= 10, exponent++;
-    put_number(digits);
-    if (exponent < 0) put("e-"), put_number((u64)-exponent);
-    else put("e"), put_number((u64)exponent);
+    text = append_number(text, digits);
+    if (exponent < 0) return append_number(append_text(text, "e-"), (u64)-exponent);
+    return append_number(append_text(text, "e"), (u64)exponent);
+}
+
+static void put_float(float value) {
+    char text[32];
+    *shader_float_text(text, value) = 0;
+    put(text);
 }
 
 static void put_type(const Type *t) {

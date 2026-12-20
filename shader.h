@@ -8,6 +8,21 @@
 
 typedef enum { STAGE_VERTEX, STAGE_FRAGMENT, STAGE_COMPUTE } ShaderStage;
 
+/* Errors unwind straight out of the compile, so checks need not be threaded through every
+   function. The compiler's own setjmp needs no C library, but clang has none on arm64; Apple's
+   arm64 build links libSystem anyway, so it uses that one there. */
+#if defined(__APPLE__) && defined(__aarch64__)
+int _setjmp(void *buffer);
+_Noreturn void _longjmp(void *buffer, int value);
+typedef u64 Unwind[48];
+#define UNWIND_SET(buffer) _setjmp(buffer)
+#define UNWIND_JUMP(buffer) _longjmp(buffer, 1)
+#else
+typedef void *Unwind[5];
+#define UNWIND_SET(buffer) __builtin_setjmp(buffer)
+#define UNWIND_JUMP(buffer) __builtin_longjmp(buffer, 1)
+#endif
+
 /* ---------------------------------------------------------------- types
    Interned: two types are the same exactly when their pointers are equal. */
 typedef enum { KIND_VOID, KIND_NUMERIC, KIND_SAMPLER, KIND_IMAGE, KIND_STRUCT, KIND_ARRAY } TypeKind;
@@ -256,6 +271,19 @@ typedef struct {
     u32 uniform_offset[32];   /* by location: where that loose uniform sits in the push constants, or NO_UNIFORM */
 } Spirv;
 int shader_spirv(const Shader *shader, Spirv *out, char *error, u32 error_size);
+
+/* The stage as Metal Shading Language 2.1 (msl.c), for metal.c. Resource numbers, as the host
+   binds them: [[buffer(b)]] for uniform block b (up to 7), [[buffer(8 + b)]] for buffer block b (up to 21), and
+   [[buffer(30)]] for the loose uniforms, one struct in location order with Metal's own layout;
+   [[texture(b)]] with [[sampler(b)]] for sampler b, [[texture(16 + b)]] for image b; vertex
+   attributes at [[attribute(location)]]. The entry point is vertex_main, fragment_main or
+   compute_main. Depth comes out 0..w, as on Vulkan; the host draws with a flipped viewport so
+   rows sit in memory as OpenGL's do (see vkgl.c). Returns the length, or 0 if out ran short or
+   the stage uses something Metal cannot match, written to error. */
+u64 shader_msl(const Shader *shader, char *out, u64 room, char *error, u32 error_size);
+
+/* A float as text that reads back to exactly its bits, for the text back ends. Returns the end. */
+char *shader_float_text(char *text, float value);
 
 /* The numeric type with these parts, for backends that build types of their own. */
 const Type *numeric_type(Base base, u32 rows, u32 columns);

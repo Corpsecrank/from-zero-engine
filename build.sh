@@ -33,14 +33,22 @@ windows)
         build/windows/kernel32.lib build/windows/d3d12.lib ;;
 macos)
     mkdir -p build/macos
-    for source in engine macos metal; do
+    for source in engine macos metal shader glsl msl; do
         clang --target=arm64-apple-macos13 $FLAGS -DMETAL_BACKEND -c $source.c -o build/macos/$source.o
     done
     echo "Compiled build/macos/*.o. Link on a Mac with: cc build/macos/*.o -framework Metal -lobjc -o scratch-engine-metal" ;;
 test)
-    mkdir -p build
+    mkdir -p build/msl
+    : > build/msl/metal_stdlib   # the real one is Apple's; metal_check.h stands in
     cc -O2 -Wall -Wextra -ffreestanding -o build/physics-test physics_test.c physics.c -lm && build/physics-test
-    cc -O2 -Wall -Wextra -ffreestanding -o build/shader-test shader_test.c shader.c && build/shader-test ;;
+    cc -O2 -Wall -Wextra -ffreestanding -o build/shader-test shader_test.c shader.c glsl.c msl.c && build/shader-test
+    # Every stage's MSL through clang against a stand-in for Metal's library (metal_check.h): a check of
+    # syntax and types only, since Apple's compiler runs only on Apple's systems.
+    for stage in build/msl/*.metal; do
+        clang++ -std=c++17 -fsyntax-only -fms-extensions -Wno-unknown-attributes -Wno-ignored-attributes -Wno-parentheses-equality -I build/msl -include metal_check.h -x c++ "$stage" \
+            || { echo "MSL FAIL  $stage"; exit 1; }
+    done
+    echo "$(ls build/msl/*.metal | wc -l) stages of MSL checked" ;;
 *)
     cc $LINUX_FLAGS -static -o scratch-engine engine.c linux.c ;;
 esac

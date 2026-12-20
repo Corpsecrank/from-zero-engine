@@ -11,7 +11,7 @@
 #define ARENA_SIZE (64ull << 20)   /* ponytail: one fixed arena, reset per compile; viewer.glsl's largest stage needs a few MB */
 static u8 *arena;
 static u64 arena_used;
-static void *unwind[5];            /* for __builtin_setjmp: no C library here */
+static Unwind unwind;
 static char *error_text;
 static u32 error_room;
 
@@ -35,7 +35,7 @@ static void __attribute__((noreturn)) fail_at(u32 line, const char *what, const 
         out = put_text(out, end, "'");
     }
     *out = 0;
-    __builtin_longjmp(unwind, 1);
+    UNWIND_JUMP(unwind);
 }
 
 static void *grab(u64 size) {
@@ -387,7 +387,7 @@ static void lex(const char *text) {
 
 /* ---------------------------------------------------------------- types */
 
-static Type void_type = { KIND_VOID };
+static Type void_type = { .kind = KIND_VOID };
 static Type numerics[4][4][4];   /* base, rows - 1, columns - 1 */
 static Type samplers[4];
 static Type images[3];
@@ -1675,7 +1675,7 @@ const Shader *shader_compile(const char *source, const char *stage_name, ShaderS
     arena_used = 0;
     error_text = error, error_room = error_size;
     *error = 0;
-    if (__builtin_setjmp(unwind)) return 0;
+    if (UNWIND_SET(unwind)) return 0;
     names = grab(NAME_SLOTS * sizeof *names);
     bindings = 0, binding_count = 0, depth = 0, functions = 0, function_count = 0, array_types = 0, array_type_count = 0;
     loop_depth = 0, current_function = 0, define_count = 0, position = 0;

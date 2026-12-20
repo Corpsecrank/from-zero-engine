@@ -6,6 +6,8 @@ void *calloc(unsigned long count, unsigned long size);
 typedef struct FILE FILE;
 FILE *fopen(const char *path, const char *mode);
 unsigned long fread(void *data, unsigned long size, unsigned long count, FILE *file);
+unsigned long fwrite(const void *data, unsigned long size, unsigned long count, FILE *file);
+int fclose(FILE *file);
 
 void *allocate_memory(u64 size) { return calloc(1, size); }
 u64 text_length(const char *text) { u64 n = 0; while (text[n]) n++; return n; }
@@ -97,6 +99,19 @@ int main(void) {
         u32 functions = 0, globals = 0;
         for (u32 f = 0; f < shader->function_count; f++) functions += shader->functions[f]->used;
         for (u32 g = 0; g < shader->global_count; g++) globals += shader->globals[g]->used;
+        static char msl[1 << 20];
+        u64 length_msl = shader_msl(shader, msl, sizeof msl, error, sizeof error);
+        if (!length_msl) {
+            printf("%-28s FAIL  MSL: %s\n", names[i], error);
+            failed++;
+            continue;
+        }
+        char path[96];
+        *append_text(append_text(append_text(path, "build/msl/"), names[i]), ".metal") = 0;
+        FILE *metal = fopen(path, "wb");
+        if (!metal) return printf("cannot write %s\n", path), 1;
+        fwrite(msl, 1, length_msl, metal);
+        fclose(metal);
         printf("%-28s PASS  %u functions, %u globals reached\n", names[i], functions, globals);
     }
     printf("%u of %u stages compiled\n", count - failed, count);

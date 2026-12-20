@@ -47,7 +47,7 @@ enum { PLAIN, STD140, STD430 };   /* the layouts a type may be laid out in */
 
 /* ---------------------------------------------------------------- errors and sections */
 
-static void *unwind[5];
+static Unwind unwind;
 static char *error_text;
 static u32 error_room;
 
@@ -58,7 +58,7 @@ static void __attribute__((noreturn)) refuse(u32 line, const char *what) {
     for (u32 p = 0; p < 4; p++)
         for (const char *t = parts[p]; *t && out < end; t++) *out++ = *t;
     *out = 0;
-    __builtin_longjmp(unwind, 1);
+    UNWIND_JUMP(unwind);
 }
 
 /* A module is assembled from sections, as SPIR-V fixes their order. */
@@ -1134,7 +1134,7 @@ int shader_spirv(const Shader *compiled, Spirv *out, char *error, u32 error_size
     for (u32 s = 0; s < 8; s++) sections[s]->count = 0;
     error_text = error, error_room = error_size;
     *error = 0;
-    if (__builtin_setjmp(unwind)) return 0;
+    if (UNWIND_SET(unwind)) return 0;
     shader = compiled;
     next_id = 1, used_capabilities = 0, type_id_count = pointer_id_count = constant_id_count = 0;
     interface_count = 0, push_variable = 0, loop_count = 0;
