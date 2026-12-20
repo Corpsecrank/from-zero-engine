@@ -1714,35 +1714,52 @@ void main() {
 }
 #endif
 
-#ifdef TEXT_VERTEX
-/* The game's text: each glyph a quad from the list text_draw filled, in window pixels from the top-left. */
-struct Glyph { vec4 rect; vec4 atlas; vec4 color; };   /* rect and atlas: x, y, width, height, in pixels and texels */
-layout(std430, binding = 6) readonly buffer Glyphs { Glyph glyphs[]; };
+#ifdef SCREEN_VERTEX
+/* The game's 2D layer: quads in the order it drew them, in window pixels from the top-left. Each is
+   a glyph of text, a rounded rectangle or an image (Quad.kind.x: 0, 1, 2). */
+struct Quad { vec4 rect; vec4 source; vec4 color; vec4 kind; };   /* rect: x, y, width, height; source: the same in texels; kind.y: corner radius */
+layout(std430, binding = 6) readonly buffer Quads { Quad quads[]; };
 layout(location = 0) uniform vec4 screen;   /* width, height, 1 / width, 1 / height */
-out vec2 atlas_at;
-flat out vec4 glyph_color;
+out vec2 source_at, from_centre;
+flat out vec4 quad_color, quad_kind;
+flat out vec2 half_size;
 void main() {
     const vec2 CORNERS[6] = vec2[6](vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(1.0, 1.0), vec2(0.0, 0.0), vec2(1.0, 1.0), vec2(0.0, 1.0));
-    Glyph g = glyphs[gl_VertexID / 6];
-    vec2 corner = CORNERS[gl_VertexID % 6], pixel = g.rect.xy + corner * g.rect.zw;
-    atlas_at = g.atlas.xy + corner * g.atlas.zw;
-    glyph_color = g.color;
+    Quad q = quads[gl_VertexID / 6];
+    vec2 corner = CORNERS[gl_VertexID % 6], pixel = q.rect.xy + corner * q.rect.zw;
+    source_at = q.source.xy + corner * q.source.zw;
+    half_size = q.rect.zw * 0.5;
+    from_centre = (corner - 0.5) * q.rect.zw;
+    quad_color = q.color;
+    quad_kind = q.kind;
     gl_Position = vec4(pixel * screen.zw * 2.0 - 1.0, 0.0, 1.0);   /* row 0 is the top: the output comes out top row first */
 }
 #endif
 
-#ifdef TEXT_FRAGMENT
-/* The atlas holds each texel's distance to the glyph's edge, 0.5 on it (Green 2007), so the edge
-   stays sharp at any size: it is cut where the distance crosses 0.5, softened over one pixel. A
-   dark halo a little outside keeps text readable over bright and dark scenes alike. */
-layout(binding = 0) uniform sampler2D atlas;
-in vec2 atlas_at;
-flat in vec4 glyph_color;
-layout(location = 0) out vec4 out_color;
+#ifdef SCREEN_FRAGMENT
+layout(binding = 0) uniform sampler2D source;   /* the font atlas, or the image */
+in vec2 source_at, from_centre;
+flat in vec4 quad_color, quad_kind;
+flat in vec2 half_size;
+layout(location = 0) out vec4 out_color;   /* premultiplied */
 void main() {
-    float distance = texture(atlas, atlas_at / vec2(textureSize(atlas, 0))).r;
-    float pixel = 0.7 * length(vec2(dFdx(distance), dFdy(distance)));
-    float fill = smoothstep(0.5 - pixel, 0.5 + pixel, distance), halo = smoothstep(0.3 - pixel, 0.4 + pixel, distance);
-    out_color = vec4(glyph_color.rgb * fill, max(fill, 0.6 * halo)) * glyph_color.a;   /* premultiplied */
+    vec2 at = source_at / vec2(textureSize(source, 0));
+    if (quad_kind.x == 0.0) {
+        /* Text: the atlas holds each texel's distance to the glyph's edge, 0.5 on it (Green 2007),
+           so the edge is cut sharp at any size, softened over one pixel. A dark halo a little
+           outside keeps it readable over bright and dark scenes alike. */
+        float distance = texture(source, at).r, pixel = 0.7 * length(vec2(dFdx(distance), dFdy(distance)));
+        float fill = smoothstep(0.5 - pixel, 0.5 + pixel, distance), halo = smoothstep(0.3 - pixel, 0.4 + pixel, distance);
+        out_color = vec4(quad_color.rgb * fill, max(fill, 0.6 * halo)) * quad_color.a;
+    } else if (quad_kind.x == 1.0) {
+        /* A rounded rectangle: the distance to its edge, smoothed over one pixel. */
+        float radius = min(quad_kind.y, min(half_size.x, half_size.y));
+        vec2 q = abs(from_centre) - half_size + radius;
+        float distance = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
+        out_color = vec4(quad_color.rgb, 1.0) * quad_color.a * clamp(0.5 - distance, 0.0, 1.0);
+    } else {
+        vec4 texel = texture(source, at);   /* an image, tinted */
+        out_color = vec4(texel.rgb * quad_color.rgb, 1.0) * texel.a * quad_color.a;
+    }
 }
 #endif

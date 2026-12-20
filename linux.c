@@ -200,12 +200,14 @@ static void handle_pointer(u32 opcode, const u32 *args) {
             input.look_x += x - pointer.x;
             input.look_y += y - pointer.y;
         }
-        pointer.x = x;
-        pointer.y = y;
+        pointer.x = input.pointer_x = x;
+        pointer.y = input.pointer_y = y;
     } else if (opcode == 1) {
         pointer.dragging = 0;
-    } else if (opcode == 3 && args[2] == 0x110) {   /* BTN_LEFT */
-        pointer.dragging = args[3] == 1;
+        input.buttons[0] = input.buttons[1] = input.buttons[2] = 0;
+    } else if (opcode == 3 && args[2] >= 0x110 && args[2] <= 0x112) {   /* BTN_LEFT, BTN_RIGHT, BTN_MIDDLE */
+        input.buttons[args[2] - 0x110] = args[3] == 1;
+        if (args[2] == 0x110) pointer.dragging = args[3] == 1;
     }
 }
 

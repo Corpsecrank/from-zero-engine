@@ -37,7 +37,8 @@ __asm__(".section .rodata\n.global font_sdf\n.hidden font_sdf\n.balign 4\nfont_s
 #define MAX_CRATES 16
 #define MAX_MODELS 16
 #define MAX_OBJECTS 64
-#define MAX_GLYPHS 4096   /* a frame's text */
+#define MAX_QUADS 4096    /* a frame's 2D layer */
+#define MAX_IMAGES 64
 #define OBJECT_DENSITY 500.0f   /* a thrown object weighs as light wood, so it floats */
 #define WAVE_WIDTH 512          /* the pool's wave grid; matches WAVE_CELLS in viewer.glsl */
 #define WAVE_HEIGHT 163
@@ -65,7 +66,9 @@ static const struct { float position[3], color[3]; int fire; } LIGHTS[] = {
 typedef struct { u32 first_primitive, primitive_count; float centre[3], half[3]; } Model;   /* centre, half: its bounding box */
 typedef struct { u32 magic, atlas_width, atlas_height, glyph_count, first; float size, line_height, ascent, spread; } FontHeader;   /* font_bake.py */
 typedef struct { float advance, x, y, width, height; u32 atlas_x, atlas_y; } FontGlyph;
-typedef struct { float rect[4], atlas[4], color[4]; } TextGlyph;   /* matches Glyph in viewer.glsl */
+typedef struct { float rect[4], source[4], color[4], kind[4]; } ScreenQuad;   /* matches Quad in viewer.glsl */
+enum { QUAD_GLYPH, QUAD_RECT, QUAD_IMAGE };
+typedef struct { u32 texture, width, height; u8 *pixels; } ScreenImage;   /* pixels: until it is on the GPU */
 
 typedef struct {
     u32 model, thrown;
@@ -81,8 +84,11 @@ static struct {
     u32 model_count, object_count, object_program, object_shadow_program;
     const FontHeader *font;
     const FontGlyph *font_glyphs;
-    TextGlyph text[MAX_GLYPHS];
-    u32 text_count, text_program, text_buffer, font_atlas;
+    ScreenQuad quads[MAX_QUADS];
+    u32 quad_textures[MAX_QUADS], quad_count, screen_program, screen_buffer, font_atlas, screen_ready;
+    ScreenImage images[MAX_IMAGES];
+    u32 image_count;
+    u8 was_button[3];
     u32 width, height, frame_number, features;
     u32 render_width, render_height;   /* everything before the anti-aliasing, which upscales to width by height */
     u32 vertex_array, vertex_buffer, index_buffer, uniform_buffer, exposure_buffer, readback[2];
@@ -600,7 +606,7 @@ static void create_programs(void) {
     v.crate_shadow_program = program("CRATE_VERTEX", "BALL_SHADOW_FRAGMENT");
     v.object_program = program("OBJECT_VERTEX", "OBJECT_FRAGMENT");
     v.object_shadow_program = program("OBJECT_VERTEX", "SHADOW_FRAGMENT");
-    v.text_program = program("TEXT_VERTEX", "TEXT_FRAGMENT");
+    v.screen_program = program("SCREEN_VERTEX", "SCREEN_FRAGMENT");
     v.reflection_program = program("REFLECTION_TRACE_COMPUTE", 0);
     v.wave_program = program("WAVE_COMPUTE", 0);
     v.impact_program = program("IMPACT_VERTEX", "IMPACT_FRAGMENT");
@@ -1065,7 +1071,7 @@ static void draw_spray(u32 current) {
     gl.Disable(GL_DEPTH_TEST);
 }
 
-static void draw_text(void);
+static void draw_screen(void);
 
 static void render_frame(float seconds) {
     update_camera_matrices();
@@ -1225,8 +1231,8 @@ static void render_frame(float seconds) {
     bind(0, GL_TEXTURE_2D, v.lens);
     bind(1, GL_TEXTURE_2D, v.bloom[0]);
     fullscreen(v.output_target, v.width, v.height);
-    draw_text();
-    mark("exposure, final and text");
+    draw_screen();
+    mark("exposure, final and 2D");
     if (profile.on) print_milliseconds("    CPU to submit the frame ", now_seconds() - frame_cpu);
     v.frame_number++;
 }
@@ -1282,6 +1288,10 @@ void mouse_moved(float *x, float *y) {
     input.look_x = input.look_y = 0;
 }
 
+void mouse_position(float *x, float *y) { *x = input.pointer_x, *y = input.pointer_y; }
+int mouse_held(u32 button) { return button < 3 && input.buttons[button]; }
+int mouse_pressed(u32 button) { return button < 3 && input.buttons[button] && !v.was_button[button]; }
+
 void camera_place(const float position[3], float yaw, float pitch) {
     for (int i = 0; i < 3; i++) v.camera[i] = position[i];
     v.yaw = yaw;
@@ -1308,7 +1318,7 @@ void effects_set(u32 features) {
     v.history_valid = 0;   /* the last frame was drawn another way */
 }
 
-/* ---------------------------------------------------------------- text */
+/* ---------------------------------------------------------------- the 2D layer */
 
 static void read_font(void) {   /* before game_start, so a game can measure text there */
     v.font = (const FontHeader *)font_sdf;
@@ -1316,14 +1326,34 @@ static void read_font(void) {   /* before game_start, so a game can measure text
     v.font_glyphs = (const FontGlyph *)(v.font + 1);
 }
 
-static void create_text(void) {
+static void upload_image(ScreenImage *image) {   /* mipmapped, so it stays smooth drawn small */
+    u32 levels = 1;
+    while ((image->width | image->height) >> levels) levels++;
+    image->texture = texture(GL_TEXTURE_2D, GL_RGBA8, image->width, image->height, levels, GL_LINEAR);
+    gl.TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (i32)image->width, (i32)image->height, GL_RGBA, GL_UNSIGNED_BYTE, image->pixels);
+    gl.GenerateMipmap(GL_TEXTURE_2D);
+    release_memory(image->pixels, (u64)image->width * image->height * 4);
+    image->pixels = 0;
+}
+
+static void create_screen(void) {
     v.font_atlas = texture(GL_TEXTURE_2D, GL_R8, v.font->atlas_width, v.font->atlas_height, 1, GL_LINEAR);
     gl.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
     gl.TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (i32)v.font->atlas_width, (i32)v.font->atlas_height, GL_RED, GL_UNSIGNED_BYTE,
                      (const u8 *)(v.font_glyphs + v.font->glyph_count));
     gl.PixelStorei(GL_UNPACK_ALIGNMENT, 4);
-    v.text_buffer = storage_buffer(6, sizeof v.text, 0);
-    gl.BufferData(GL_SHADER_STORAGE_BUFFER, sizeof v.text, 0, GL_DYNAMIC_DRAW);   /* rewritten every frame */
+    v.screen_buffer = storage_buffer(6, sizeof v.quads, 0);
+    gl.BufferData(GL_SHADER_STORAGE_BUFFER, sizeof v.quads, 0, GL_DYNAMIC_DRAW);   /* rewritten every frame */
+    for (u32 i = 0; i < v.image_count; i++) upload_image(&v.images[i]);   /* those game_start loaded */
+    v.screen_ready = 1;
+}
+
+static void screen_quad(u32 texture, const float rect[4], const float source[4], const float color[4], float kind, float radius) {
+    if (v.quad_count == MAX_QUADS) return;   /* past the cap the rest of the frame's 2D goes undrawn */
+    ScreenQuad *q = &v.quads[v.quad_count];
+    for (int i = 0; i < 4; i++) q->rect[i] = rect[i], q->source[i] = source[i], q->color[i] = color[i];
+    q->kind[0] = kind, q->kind[1] = radius, q->kind[2] = q->kind[3] = 0;
+    v.quad_textures[v.quad_count++] = texture;
 }
 
 static const FontGlyph *font_glyph(char c) {   /* characters the font lacks show as '?' */
@@ -1339,10 +1369,10 @@ void text_draw(const char *text, float x, float y, float size, const float color
             continue;
         }
         const FontGlyph *g = font_glyph(*c);
-        if (g->width > 2 * v.font->spread && v.text_count < MAX_GLYPHS) {   /* the space has nothing to draw */
-            TextGlyph *t = &v.text[v.text_count++];
-            *t = (TextGlyph){ { pen_x + g->x * scale, baseline + g->y * scale, g->width * scale, g->height * scale },
-                              { (float)g->atlas_x, (float)g->atlas_y, g->width, g->height }, { color[0], color[1], color[2], color[3] } };
+        if (g->width > 2 * v.font->spread) {   /* the space has nothing to draw */
+            float rect[4] = { pen_x + g->x * scale, baseline + g->y * scale, g->width * scale, g->height * scale };
+            float source[4] = { (float)g->atlas_x, (float)g->atlas_y, g->width, g->height };
+            screen_quad(v.font_atlas, rect, source, color, QUAD_GLYPH, 0);
         }
         pen_x += g->advance * scale;
     }
@@ -1359,20 +1389,64 @@ float text_width(const char *text, float size) {
     return widest * size / v.font->size;
 }
 
-static void draw_text(void) {   /* over the finished frame, then forgotten */
-    if (!v.text_count) return;
-    gl.BindBuffer(GL_SHADER_STORAGE_BUFFER, v.text_buffer);
-    gl.BufferSubData(GL_SHADER_STORAGE_BUFFER, 0, (i64)(v.text_count * sizeof v.text[0]), v.text);
-    gl.UseProgram(v.text_program);
+void rect_draw(float x, float y, float width, float height, float radius, const float color[4]) {
+    const float rect[4] = { x, y, width, height }, none[4] = { 0, 0, 1, 1 };
+    screen_quad(v.font_atlas, rect, none, color, QUAD_RECT, radius);   /* any texture: a rectangle reads none */
+}
+
+u32 image_load(const char *path) {
+    if (v.image_count == MAX_IMAGES) fail("image_load: 64 images at most");
+    u64 size;
+    const u8 *file = read_file(path, &size);
+    Image decoded;
+    if (!file || !(decode_png(file, size, &decoded) || decode_jpeg(file, size, &decoded))) {
+        print(path);
+        fail(": not a PNG or JPEG image this engine can read");
+    }
+    ScreenImage *image = &v.images[v.image_count];
+    *image = (ScreenImage){ 0, decoded.width, decoded.height, decoded.pixels };
+    if (v.screen_ready) upload_image(image);   /* otherwise when the GPU is ready */
+    return v.image_count++;
+}
+
+void image_size(u32 image, float *width, float *height) {
+    *width = (float)v.images[image].width, *height = (float)v.images[image].height;
+}
+
+void sprite_draw(u32 image, float x, float y, float width, float height, const float color[4]) {
+    const ScreenImage *i = &v.images[image];
+    const float rect[4] = { x, y, width, height }, source[4] = { 0, 0, (float)i->width, (float)i->height };
+    screen_quad(i->texture, rect, source, color, QUAD_IMAGE, 0);
+}
+
+/* ponytail: one look for every button; a game wanting its own builds it from rect_draw, text_draw and the mouse. */
+int button_draw(const char *label, float x, float y, float width, float height) {
+    static const float REST[4] = { 0.08f, 0.09f, 0.11f, 0.72f }, HOVER[4] = { 0.2f, 0.23f, 0.28f, 0.85f }, HELD[4] = { 0.32f, 0.4f, 0.5f, 0.9f };
+    static const float LABEL[4] = { 0.95f, 0.96f, 0.98f, 1 };
+    int over = input.pointer_x >= x && input.pointer_x < x + width && input.pointer_y >= y && input.pointer_y < y + height;
+    rect_draw(x, y, width, height, height * 0.25f, !over ? REST : input.buttons[MOUSE_LEFT] ? HELD : HOVER);
+    float size = height * 0.45f;
+    text_draw(label, x + (width - text_width(label, size)) * 0.5f, y + (height - v.font->line_height * size / v.font->size) * 0.5f, size, LABEL);
+    return over && mouse_pressed(MOUSE_LEFT);
+}
+
+static void draw_screen(void) {   /* over the finished frame, in the order drawn, then forgotten */
+    if (!v.quad_count) return;
+    gl.BindBuffer(GL_SHADER_STORAGE_BUFFER, v.screen_buffer);
+    gl.BufferSubData(GL_SHADER_STORAGE_BUFFER, 0, (i64)(v.quad_count * sizeof v.quads[0]), v.quads);
+    gl.UseProgram(v.screen_program);
     gl.Uniform4f(0, (float)v.width, (float)v.height, 1.0f / (float)v.width, 1.0f / (float)v.height);
-    bind(0, GL_TEXTURE_2D, v.font_atlas);
     gl.Enable(GL_BLEND);
     gl.BlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
     gl.BindFramebuffer(GL_FRAMEBUFFER, v.output_target);
     gl.Viewport(0, 0, (i32)v.width, (i32)v.height);
-    gl.DrawArrays(GL_TRIANGLES, 0, (i32)(v.text_count * 6));
+    for (u32 first = 0, last; first < v.quad_count; first = last) {   /* one draw for each run of quads with the same texture */
+        for (last = first + 1; last < v.quad_count && v.quad_textures[last] == v.quad_textures[first];) last++;
+        bind(0, GL_TEXTURE_2D, v.quad_textures[first]);
+        gl.DrawArrays(GL_TRIANGLES, (i32)(first * 6), (i32)((last - first) * 6));
+    }
     gl.Disable(GL_BLEND);
-    v.text_count = 0;
+    v.quad_count = 0;
 }
 
 static void save_view(const char *path) {
@@ -1524,7 +1598,7 @@ int viewer_main(const char *scene_path, int screenshot, int validate, int own, i
     upload_scene();
     create_targets();
     create_programs();
-    create_text();
+    create_screen();
     v.random = 0x9E3779B9u;
     render_light_shadows();
     create_indirect_lighting();
@@ -1612,6 +1686,7 @@ int viewer_main(const char *scene_path, int screenshot, int validate, int own, i
             smooth_dt += ((dt > 0.1f ? 0.1f : dt) - smooth_dt) * 0.1f;
             game_update(smooth_dt);
             memcpy(v.was_down, input.down, sizeof v.was_down);
+            memcpy(v.was_button, input.buttons, sizeof v.was_button);
             float forward[3], right[3], up[3];
             camera_axes(forward, right, up);
             audio_mix(v.camera, right);

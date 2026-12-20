@@ -13,6 +13,10 @@ void game_update(float dt);   /* dt: seconds since the last update, smoothed so 
 int key_held(u32 key);
 int key_pressed(u32 key);                 /* went down since the last update */
 void mouse_moved(float *x, float *y);     /* pointer movement while dragging since the last update, in pixels */
+void mouse_position(float *x, float *y);  /* the pointer, in window pixels from the top-left */
+enum { MOUSE_LEFT, MOUSE_RIGHT, MOUSE_MIDDLE };
+int mouse_held(u32 button);
+int mouse_pressed(u32 button);            /* went down since the last update */
 
 /* the camera: yaw turns about the vertical, 0 looking down -z; pitch tilts up, within ±1.5 */
 void camera_place(const float position[3], float yaw, float pitch);
@@ -45,11 +49,17 @@ u32 sound_play(u32 sound, const float *position, float volume, int loop);   /* p
 void sound_move(u32 voice, const float position[3]);               /* a voice that has finished is left alone */
 void sound_stop(u32 voice);
 
-/* text over the frame, in window pixels from its top-left corner; drawn this frame only, so a
-   game draws what it wants seen every update. size: pixels an em. '\n' starts a new line. */
-void text_draw(const char *text, float x, float y, float size, const float color[4]);   /* color: red, green, blue, opacity */
-float text_width(const char *text, float size);   /* of its longest line */
+/* the 2D layer, over the frame: in window pixels from its top-left corner, drawn in the order
+   called and for this frame only, so a game draws what it wants seen every update. Colors are
+   red, green, blue, opacity, as the screen shows them. Up to 4096 quads a frame (a glyph is one). */
 void screen_size(float *width, float *height);     /* the window, in pixels */
+void text_draw(const char *text, float x, float y, float size, const float color[4]);   /* size: pixels an em; '\n' starts a line */
+float text_width(const char *text, float size);   /* of its longest line */
+void rect_draw(float x, float y, float width, float height, float radius, const float color[4]);   /* radius: rounded corners */
+u32 image_load(const char *path);                 /* a PNG or JPEG, at any time; up to 64 */
+void image_size(u32 image, float *width, float *height);
+void sprite_draw(u32 image, float x, float y, float width, float height, const float color[4]);   /* color tints it; white leaves it */
+int button_draw(const char *label, float x, float y, float width, float height);   /* 1 the update it is clicked */
 
 /* the renderer's effects, each one bit */
 enum { SHADOWS = 1, AMBIENT_OCCLUSION = 2, INDIRECT = 4, BLOOM = 8, ANTI_ALIASING = 16, FOG = 32, REFLECTIONS = 64, LENS = 128,
