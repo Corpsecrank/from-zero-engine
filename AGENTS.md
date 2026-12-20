@@ -49,7 +49,7 @@ however good it is otherwise.
    outside symbols are: Linux system calls; `kernel32.dll` on Windows;
    `libSystem` on macOS; GPU driver entry points (`vkGetInstanceProcAddr`,
    `egl*`, the D3D12 exports, `objc_msgSend`). The C library is allowed only in
-   `physics_test.c`, `shader_test.c` and `font_bake.py`.
+   `tests/` and `tools/font_bake.py`.
 2. **`nm` must stay clean.** `nm fzengine | grep ' U '` prints nothing.
    `nm -D --undefined-only fzengine-gpu` lists only `vkGetInstanceProcAddr`
    and the `egl*` functions. Adding a new one needs a stated reason.
@@ -84,8 +84,11 @@ the whole build.
 | `./build.sh windows` | `fzengine-dx12.exe` | cross build with clang + `lld-link` + `llvm-dlltool` |
 | `./build.sh macos` | `build/macos/*.o` | compiles only; linking needs a Mac |
 
-Each build takes a few seconds. **Run `build.sh` from the repository root**:
-`viewer.c` embeds `viewer.glsl` and `font.sdf` with `.incbin` by relative path.
+Each build takes a few seconds. `build.sh` changes to the repository root
+itself, because every path in it is relative to the root, and so are the
+`.incbin` paths in `src/renderer/viewer.c` (`src/renderer/viewer.glsl`,
+`assets/font.sdf`). The include folders are passed as `-I` flags, so sources
+write `#include "engine.h"` without a folder.
 
 ### The verification ladder
 
@@ -128,9 +131,22 @@ they ask.
 
 ## 4. Repository map
 
+```
+src/core/      engine.c engine.h
+src/platform/  linux.c windows.c macos.c
+src/backends/  vulkan.c vk.h opengl.c gl.h d3d12.c metal.c
+src/renderer/  viewer.c viewer.glsl scene.h vkgl.c bvh.c loaders.c physics.c audio.c
+src/shader/    shader.c shader.h glsl.c spirv.c msl.c metal_check.h
+src/game/      game.h demo.c
+tests/         physics_test.c shader_test.c
+assets/        font.sdf avocado-icon.png NotoSans-OFL.txt
+tools/         font_bake.py
+docs/          overview, water physics notes, screenshots
+```
+
 Line counts are approximate.
 
-### Core and platform
+### Core and platform (`src/core`, `src/platform`)
 
 | File | Lines | Role |
 |---|---:|---|
@@ -140,7 +156,7 @@ Line counts are approximate.
 | `windows.c` | 90 | the platform layer over `kernel32.dll`; headless only |
 | `macos.c` | 50 | the platform layer over `libSystem`; headless only |
 
-### Test-scene backends (draw `Frame`, used by the gem game and `--compare`)
+### Test-scene backends (`src/backends`; draw `Frame`, used by the gem game and `--compare`)
 
 | File | Lines | Role |
 |---|---:|---|
@@ -149,7 +165,7 @@ Line counts are approximate.
 | `d3d12.c` | 565 | Direct3D 12 through COM vtables by index; DXBC shaders assembled by hand, with a hand-computed container checksum |
 | `metal.c` | 190 | Metal through `objc_msgSend` |
 
-### The scene renderer and game layer (GPU build only, Linux only)
+### The scene renderer and game layer (`src/renderer`, `src/game`; GPU build only, Linux only)
 
 | File | Lines | Role |
 |---|---:|---|
@@ -164,7 +180,7 @@ Line counts are approximate.
 | `bvh.c` | 200 | SAH BVH builder over the scene's triangles, for GPU ray tracing and physics |
 | `loaders.c` | 900 | JSON, glTF 2.0, PNG (with inflate) and baseline JPEG |
 
-### Shader compiler
+### Shader compiler (`src/shader`)
 
 | File | Lines | Role |
 |---|---:|---|
@@ -179,10 +195,11 @@ Line counts are approximate.
 
 | Path | Role |
 |---|---|
-| `physics_test.c` | crate physics checks (uses the C library) |
-| `shader_test.c` | compiles every stage of `viewer.glsl` (every name ending `_VERTEX`, `_FRAGMENT` or `_COMPUTE`), checks 12 bad shaders fail for the right reason, writes MSL for the clang check |
-| `font_bake.py`, `font.sdf` | the font baker (run once, needs Python) and its output, a signed-distance-field atlas of printable ASCII from Noto Sans |
-| `Avocado Icon.png` | HUD icon; `demo.c` loads it as `../Avocado Icon.png`, so it must stay at the root |
+| `tests/physics_test.c` | crate physics checks (uses the C library) |
+| `tests/shader_test.c` | compiles every stage of `viewer.glsl` (every name ending `_VERTEX`, `_FRAGMENT` or `_COMPUTE`), checks 12 bad shaders fail for the right reason, writes MSL for the clang check |
+| `tools/font_bake.py`, `assets/font.sdf` | the font baker (run once, needs Python; writes `font.sdf` into the current folder, so run it inside `assets/`) and its output, a signed-distance-field atlas of printable ASCII from Noto Sans |
+| `assets/avocado-icon.png` | HUD icon; `demo.c` loads it as `../assets/avocado-icon.png` (relative to `materials/`) |
+| `assets/NotoSans-OFL.txt` | the font's license |
 | `build.sh` | every build and the tests |
 | `docs/first-8-hours-overview.md` | what was built, what works, what is missing |
 | `docs/water-physics-reference.md` | the published measurements the fountain's water is based on |
@@ -456,7 +473,7 @@ Rules a game must respect:
   clamped to ±1.5 rad. Sun elevation is kept within 0.02–1.5 rad.
 
 To make another game: write `mygame.c` with `#include "game.h"`, and replace
-`demo.c` with it in the `gpu` line of `build.sh`. Use only `game.h`.
+`src/game/demo.c` with it in the `gpu` line of `build.sh`. Use only `game.h`.
 
 ## 13. Physics, audio, loaders, BVH, font
 
@@ -476,8 +493,8 @@ To make another game: write `mygame.c` with `#include "game.h"`, and replace
 - **`bvh.c`**: top-down SAH with 12 bins per axis (Wald 2007); large triangles
   are split first (after Ernst & Greiner). Node and triangle layouts match
   `viewer.glsl`; change both together. Depth limit `BVH_MAX_DEPTH` 40.
-- **Font**: `font.sdf` is embedded with `.incbin`. Regenerate it only with
-  `font_bake.py` (needs Python and the Noto Sans TTF). Only printable ASCII.
+- **Font**: `assets/font.sdf` is embedded with `.incbin`. Regenerate it only with
+  `tools/font_bake.py`, run inside `assets/` (needs Python and the Noto Sans TTF). Only printable ASCII.
 
 ## 14. Recipes for common tasks
 
@@ -548,11 +565,13 @@ renderer needs the `gl`-table approach (`vkgl.c`) or a new shader back end
   undefined symbol and breaks the `nm` rule. Check `nm` after every build.
 - **Freestanding globals.** There is no constructor support; initialise in
   code, not with anything needing runtime setup.
-- **Relative paths everywhere.** `build.sh` from the repository root
-  (`.incbin`); the scene viewer from `materials/` (model paths, and
-  `../Avocado Icon.png`).
+- **Relative paths everywhere.** `build.sh` works from the repository root
+  (it changes there itself; `.incbin` and `tests/shader_test.c` rely on it); the
+  scene viewer must start from `materials/` (model paths, and
+  `../assets/avocado-icon.png`). Moving a file means updating `build.sh` and
+  any of these paths.
 - **`*.png` is git-ignored** (screenshots land in the working folder). Only
-  `Avocado Icon.png` is excepted. Use `.jpg` under `docs/screenshots/` for docs.
+  `assets/avocado-icon.png` is excepted. Use `.jpg` under `docs/screenshots/` for docs.
 - **Layouts shared with the GPU.** `BvhNode`, `BvhTriangle`, uniform blocks and
   several `MAX_*` limits must match `viewer.glsl` exactly.
 - **Compile order on Vulkan.** Vertex before fragment for each program.
@@ -574,7 +593,7 @@ renderer needs the `gl`-table approach (`vkgl.c`) or a new shader back end
 - **Comments are prose**: they explain why, give units, and cite papers and
   specifications. Each file opens with a comment saying what it is.
 - **`ponytail:`** marks a deliberate shortcut, usually with its upgrade path.
-  `grep -n ponytail *.c *.h` lists them. Add one when you take a shortcut;
+  `grep -rn ponytail src` lists them. Add one when you take a shortcut;
   remove it when you lift one.
 - **Errors**: `fail("plain sentence")` for unrecoverable problems; it prints
   and exits. Loaders reject bad input with a message instead of reading out of

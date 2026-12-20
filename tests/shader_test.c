@@ -65,7 +65,7 @@ static u32 refusals(void) {
 
 int main(void) {
     static char source[1 << 20];
-    FILE *file = fopen("viewer.glsl", "rb");
+    FILE *file = fopen("src/renderer/viewer.glsl", "rb");
     if (!file) return printf("viewer.glsl not found: run from the engine's folder\n"), 1;
     source[fread(source, 1, sizeof source - 1, file)] = 0;
     /* every name in the file ending _VERTEX, _FRAGMENT or _COMPUTE is a stage */

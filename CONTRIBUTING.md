@@ -30,7 +30,7 @@ how the code fits together in much more detail.
 | The operating system's own API where there is no stable system-call interface: `kernel32.dll` on Windows, `libSystem` on macOS | Any window, input or audio library (`libwayland`, SDL, GLFW, `libpulse` ...) |
 | GPU driver entry points: `vkGetInstanceProcAddr`, the `egl*` calls, `D3D12CreateDevice`, `objc_msgSend` for Metal | Graphics SDK headers (`vulkan.h`, `GL/gl.h`, the Windows SDK, Apple's frameworks) or loaders (glad, volk) |
 | Implementing a published specification or paper yourself (cite it) | Image, font, model or audio libraries (stb, libpng, FreeType, cgltf, dr_wav ...) |
-| The C library in the **test programs** (`physics_test.c`, `shader_test.c`) and in `font_bake.py`, which runs once and is not part of the engine | Shader compilers (glslang, shaderc, DXC, SPIRV-Cross) |
+| The C library in the **test programs** (`tests/`) and in `tools/font_bake.py`, which runs once and is not part of the engine | Shader compilers (glslang, shaderc, DXC, SPIRV-Cross) |
 | Compiler built-ins (`__builtin_setjmp` and similar) | Copying or porting code from another engine or library, even a small function |
 
 When in doubt, ask in an issue before writing the code.
@@ -63,7 +63,7 @@ Good places to start, roughly in order of value:
    write and test, so coordinate in an issue first.
 5. **Lift the `ponytail:` shortcuts.** Comments marked `ponytail:` record a
    known simplification and usually its upgrade path. Find them with
-   `grep -n ponytail *.c *.h`.
+   `grep -rn ponytail src`.
 
 An editor, visual scripting and networking are not planned: FZEngine is a
 framework a game calls into, not an Unreal-sized tool.
@@ -144,6 +144,7 @@ Match the code around you. The main points:
 
 **Functions and files**
 - `static` for everything that doesn't need to leave its file.
+- Put new files in the folder of their part (`src/core`, `src/platform`, `src/backends`, `src/renderer`, `src/shader`, `src/game`, `tests`) and add them to `build.sh`.
 - Every file starts with a comment that says what it is and what it relies on.
 - Anything the platform layer, a backend or the game must provide is declared in a header (`engine.h`, `scene.h`, `game.h`, `shader.h`) with a comment explaining the contract.
 
@@ -195,4 +196,4 @@ Please include:
 
 - Code you contribute is under the MIT license, like the rest of FZEngine.
 - Don't add third-party models, textures or sounds to the repository. Tests and demos fetch them, as the README does for Sponza, and must name their license.
-- Fonts or other data derived from third-party work need a compatible license, kept next to the data (see `Noto Sans License.txt`).
+- Fonts or other data derived from third-party work need a compatible license, kept next to the data (see `assets/NotoSans-OFL.txt`).

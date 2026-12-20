@@ -75,7 +75,7 @@ static void place_props(void) {
 
 void game_start(void) {
     place_props();
-    avocado_icon = image_load("../Avocado Icon.png");   /* the repository's own; materials/ holds downloads only */
+    avocado_icon = image_load("../assets/avocado-icon.png");   /* the repository's own; materials/ holds downloads only */
     whoosh = make_whoosh();
     tune_voice = sound_play(make_tune(), 0, 0.8f, 1);   /* placed at the boom box each update */
     static const float ARCH[3] = { -11.0f, 1.7f, -0.3f };   /* through the arch, into the sun shaft */

@@ -161,7 +161,7 @@ void game_update(float dt) { /* read input, move things, draw the 2D layer */ }
 ```
 
 `demo.c` is the example: it uses nothing but `game.h`. To make your own game,
-replace `demo.c` in the `gpu` line of `build.sh`.
+replace `src/game/demo.c` in the `gpu` line of `build.sh`.
 
 | Area | What a game can call |
 |---|---|
@@ -245,26 +245,39 @@ Tried it on something else? Please open an issue with the output of
 
 ## Repository layout
 
-| Path | What it is |
+```
+.
+├── src/
+│   ├── core/        engine.c, engine.h: portable core, software rasterizer, gem game, --compare
+│   ├── platform/    linux.c, windows.c, macos.c: system calls, Wayland, PulseAudio, _start
+│   ├── backends/    vulkan.c, opengl.c, d3d12.c, metal.c, vk.h, gl.h: test-scene backends
+│   ├── renderer/    viewer.c, viewer.glsl, vkgl.c, scene.h, loaders.c, bvh.c, physics.c, audio.c
+│   ├── shader/      shader.c, glsl.c, spirv.c, msl.c, shader.h, metal_check.h: the shader compiler
+│   └── game/        game.h, demo.c: the game API and the demo game
+├── tests/           physics_test.c, shader_test.c
+├── assets/          font.sdf, avocado-icon.png, NotoSans-OFL.txt
+├── tools/           font_bake.py
+├── docs/            the 8-hour overview, water physics notes, screenshots
+├── build.sh         every build and the tests
+├── AGENTS.md        a full guide to the code, for AI coding agents and new contributors
+├── CONTRIBUTING.md  how to contribute
+└── LICENSE
+```
+
+| Folder | What it is |
 |---|---|
-| `engine.c`, `engine.h` | portable core: entry, text and math helpers, the software rasterizer, the PNG writer, the gem game, backend comparison |
-| `linux.c` | raw system calls, the Wayland client and the PulseAudio client |
-| `windows.c`, `macos.c` | the same platform layer over kernel32 and libSystem |
-| `vulkan.c`, `opengl.c`, `d3d12.c`, `metal.c`, `vk.h`, `gl.h` | the backends for the test scene, and hand-written API declarations |
-| `viewer.c`, `viewer.glsl`, `scene.h` | the scene renderer and all its shaders |
-| `vkgl.c` | the renderer's OpenGL calls, done with Vulkan |
-| `game.h`, `demo.c` | everything a game sees; the demo game |
-| `audio.c` | the sound mixer and WAV reader |
-| `loaders.c` | JSON, glTF, PNG and JPEG readers |
-| `bvh.c` | the ray-tracing BVH builder |
-| `physics.c`, `physics_test.c` | balls and crates against the scene's triangles; their checks |
-| `shader.h`, `shader.c`, `glsl.c`, `spirv.c`, `msl.c`, `metal_check.h`, `shader_test.c` | the shader compiler and its checks |
-| `font_bake.py`, `font.sdf` | the text font, baked once from Noto Sans into a signed distance field |
-| `Avocado Icon.png` | the demo's HUD icon (`demo.c` loads it by this path) |
-| `build.sh` | every build and the tests |
-| `docs/` | the 8-hour overview, the water physics notes and the screenshots |
-| [`AGENTS.md`](AGENTS.md) | a full guide to the code, for AI coding agents and new contributors |
-| [`CONTRIBUTING.md`](CONTRIBUTING.md) | how to contribute |
+| `src/core` | portable core: entry, text and math helpers, the software rasterizer, the PNG writer, the gem game, backend comparison |
+| `src/platform` | raw system calls, the Wayland and PulseAudio clients (`linux.c`); the same layer over kernel32 and libSystem |
+| `src/backends` | Vulkan, OpenGL, DX12 and Metal backends for the test scene, and hand-written API declarations |
+| `src/renderer` | the scene renderer and all its shaders, the OpenGL-on-Vulkan layer, glTF/PNG/JPEG readers, the BVH, physics and the sound mixer |
+| `src/shader` | the GLSL front end and its GLSL, SPIR-V and MSL back ends |
+| `src/game` | `game.h`, everything a game sees, and `demo.c`, the demo game |
+| `tests` | physics checks and shader compiler checks (`./build.sh test`) |
+| `assets` | the baked font (embedded into the program), the demo's HUD icon, the font's license |
+| `tools` | `font_bake.py`, which baked `font.sdf` once from Noto Sans |
+| `docs` | notes and screenshots |
+
+`build.sh` changes to the repository root itself, so it can be run from anywhere.
 
 ## Contributing
 
@@ -276,6 +289,6 @@ code fits together.
 ## Licenses
 
 FZEngine is under the MIT license ([`LICENSE`](LICENSE)). The font in
-`font.sdf` is made from Noto Sans, under the SIL Open Font License 1.1
-([`Noto Sans License.txt`](Noto%20Sans%20License.txt)). The test assets aren't
+`assets/font.sdf` is made from Noto Sans, under the SIL Open Font License 1.1
+([`assets/NotoSans-OFL.txt`](assets/NotoSans-OFL.txt)). The test assets aren't
 part of this repository; each comes with its own license.
